@@ -64,14 +64,34 @@ struct BleTabView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack(spacing: 6) {
-                        Text("总开关").font(.caption).foregroundColor(.secondary)
-                        Toggle("", isOn: Binding(
-                            get: { model.keySwitchOn },
-                            set: { model.setKeySwitch($0) }
-                        ))
-                        .labelsHidden()
+                    // === 为什么不用 Toggle（这里被坑过）===
+                    //
+                    // 把 Toggle 放进 toolbar 再 `.labelsHidden()`，iOS 15 会把
+                    // 整个开关染成导航栏的 tint 色，渲染出来就是一个**纯蓝方块**，
+                    // 看不出开/关，也不像开关 —— 用户反馈「不像个开关按钮」正是这个。
+                    //
+                    // 改成显式按钮：图标 + 明确的文字（已开 / 已关），
+                    // 状态靠颜色和文字双重表达，不依赖系统控件的渲染细节。
+                    Button(action: { model.setKeySwitch(!model.keySwitchOn) }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: model.keySwitchOn
+                                  ? "checkmark.circle.fill" : "power")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(model.keySwitchOn ? "已开启" : "已关闭")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundColor(model.keySwitchOn ? .green : .secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule().fill(
+                                model.keySwitchOn
+                                ? Color.green.opacity(0.18)
+                                : Color.gray.opacity(0.16)
+                            )
+                        )
                     }
+                    .buttonStyle(.plain)
                 }
             }
             .onAppear(perform: startTicker)

@@ -200,6 +200,13 @@ public final class BackgroundKeeper: NSObject {
 
     private func beginBackgroundTask(reason: String) {
         #if os(iOS)
+        // `UIApplication.shared` 只在主线程合法。本类由会话/定位回调驱动，
+        // 不能假设调用方一定在主线程 —— 一旦在后台线程碰它，
+        // 轻则断言失败，重则直接崩。统一在主线程执行。
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.beginBackgroundTask(reason: reason) }
+            return
+        }
         guard backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: reason) { [weak self] in
             // 到期回调：必须在几毫秒内结束，否则被强杀
@@ -214,6 +221,10 @@ public final class BackgroundKeeper: NSObject {
 
     private func endBackgroundTask() {
         #if os(iOS)
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.endBackgroundTask() }
+            return
+        }
         guard backgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundTask)
         backgroundTask = .invalid
@@ -250,18 +261,49 @@ public final class BackgroundKeeper: NSObject {
     // MARK: - 位置唤醒（第二路）
 
     private func startLocationWake() {
+        // === 致命坑：没声明 location 后台模式就设这个属性 → 直接闪退 ===
+        //
+        // `allowsBackgroundLocationUpdates = true` 在 Info.plist 的
+        // UIBackgroundModes 不含 "location" 时会抛
+        // NSInternalInconsistencyException（"must have the location value
+        // in the UIBackgroundModes array"），这是**未捕获的 ObjC 异常**，
+        // Swift 的 do/catch 接不住 —— 表现为点开关瞬间闪退。
+        //
+        // 所以这里必须先查 Info.plist 再决定，不能无条件设 true。
+        #if os(iOS)
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        let hasLocationMode = modes.contains("location")
+        #endif
+
         let m = CLLocationManager()
+
+        // delegate 必须**先设**：`requestWhenInUseAuthorization()` 会同步回调
+        // `didChangeAuthorization`，delegate 若还是 nil，这次回调直接丢失，
+        // 后续授权通过也就不会自动拉起监听。
         m.delegate = self
         m.desiredAccuracy = kCLLocationAccuracyHundredMeters
-        m.allowsBackgroundLocationUpdates = true
         m.pausesLocationUpdatesAutomatically = false
 
         let st = m.authorizationStatus
         if st == .notDetermined {
             m.requestWhenInUseAuthorization()
         }
-        // 显著位置变化：耗电极低，但能把进程唤醒
+
+        #if os(iOS)
+        // 只有真的声明了 location 后台模式才允许设这个属性。
+        // 没声明时不设 —— 显著位置变化在**前台**仍然能工作（只是后台唤醒弱），
+        // 总比闪退好。这条路径在当前 plist 下就是实际生效的那条。
+        if hasLocationMode {
+            m.allowsBackgroundLocationUpdates = true
+        } else {
+            log("未声明 location 后台模式 → 跳过 allowsBackgroundLocationUpdates（避免闪退）")
+        }
+        #endif
+
+        // 显著位置变化：耗电极低，但能把进程唤醒。
+        // 这是 iOS 10 起就有的接口，不需要 location 后台模式也能调。
         m.startMonitoringSignificantLocationChanges()
+
         locationManager = m
         log("位置唤醒已开启（显著位置变化）")
     }
@@ -275,14 +317,17 @@ public final class BackgroundKeeper: NSObject {
         out.append("当前状态：\(state.text)")
 
         #if os(iOS)
-        let app = UIApplication.shared
-        let bg = app.backgroundTimeRemaining
-        if bg.isFinite && bg < 100000 {
-            out.append(String(format: "剩余后台时间：%.0f 秒", bg))
-        } else {
-            out.append("剩余后台时间：无限（entitlement 生效）")
+        // 同 beginBackgroundTask：`UIApplication.shared` 必须主线程访问。
+        // diagnose() 会被 1 Hz 的 UI 定时器调用，正常在主线程；
+        // 但要有保护，否则某次后台回调顺手调一下就崩。
+        if Thread.isMainThread {
+            let bg = UIApplication.shared.backgroundTimeRemaining
+            if bg.isFinite && bg < 100000 {
+                out.append(String(format: "剩余后台时间：%.0f 秒", bg))
+            } else {
+                out.append("剩余后台时间：无限（entitlement 生效）")
+            }
         }
-
         out.append("位置授权：\(Self.describeAuth(locationManager?.authorizationStatus ?? .notDetermined))")
         #endif
 
@@ -298,6 +343,10 @@ public final class BackgroundKeeper: NSObject {
     /// 检查 jetsam / 后台 task 等私有 entitlement 是否被系统接受。
     private func diagnoseEntitlements() {
         #if os(iOS)
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.diagnoseEntitlements() }
+            return
+        }
         let bg = UIApplication.shared.backgroundTimeRemaining
         if bg.isFinite && bg < 100000 {
             log(String(format: "后台时间受限：约 %.0f 秒（私有 entitlement 未生效，靠 bluetooth-central 兜底）", bg))

@@ -443,10 +443,17 @@ final class SessionModel: ObservableObject {
             k.onState = { [weak self] st in
                 DispatchQueue.main.async { self?.keepAliveText = st.text }
             }
+            // 保活层自己的日志必须转进主日志流，否则出问题时
+            // 用户只能看到「未启动」，看不到为什么 —— 这正是之前
+            // 点开关闪退却查不出线索的原因。
+            k.onLog = { [weak self] line in
+                self?.appendLog(line)
+            }
             k.start()
             appendLog("后台保活已启用")
         } else {
             k.stop()
+            k.onLog = nil
             appendLog("后台保活已关闭")
         }
         refreshKeepAlive()

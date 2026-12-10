@@ -112,6 +112,9 @@ targets:
         # （iOS 规定读 SSID 必须有定位授权）。
         NSLocationWhenInUseUsageDescription: >-
           用于识别当前连接的 WiFi，从而在指定网络下暂停自动上锁。
+        # 后台定位也要有这个键，否则申请 Always 时系统直接拒。
+        NSLocationAlwaysAndWhenInUseUsageDescription: >-
+          用于在后台判断车辆位置变化，作为蓝牙被系统降频时的第二路唤醒源。
         # 运动与健身：静止检测与走动唤醒用 CoreMotion。
         NSMotionUsageDescription: >-
           用于判断手机是否静止（如放在口袋或桌上），以减少无意义的蓝牙扫描耗电。
@@ -121,10 +124,16 @@ targets:
         NSCameraUsageDescription: >-
           需要用相机扫描凭证二维码，把已绑定的车钥匙导入本机。
 
-        # 后台模式：车钥匙必须在后台继续维持蓝牙连接，
-        # 否则锁屏后链路立刻断开，自动解锁就失效了。
+        # 后台模式：
+        #   bluetooth-central —— 车钥匙必须在后台维持蓝牙连接，否则锁屏即断。
+        #   location          —— 位置唤醒作为第二路唤醒源。
+        #     ⚠ 这个值不加，`allowsBackgroundLocationUpdates = true` 会抛
+        #     NSInternalInconsistencyException 并**直接闪退**（Swift 接不住）。
+        #     BackgroundKeeper 里已经加了 Info.plist 运行时检查做双保险，
+        #     但正确的做法还是在这里声明。
         UIBackgroundModes:
           - bluetooth-central
+          - location
 
 # 显式声明 scheme。XcodeGen 不会为 application target 自动生成 .xcscheme，
 # 而 xcodebuild -scheme 在纯命令行环境（无 Xcode GUI 交互）下找不到
