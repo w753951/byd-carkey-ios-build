@@ -298,6 +298,9 @@ private struct ImportSection: View {
     @State private var json = ""
     @State private var report: ImportReport?
     @State private var showEditor = false
+    /// 摄像头扫码导入。原来那个「扫码」标签页是**生成**二维码给手表扫，
+    /// 走云端授权；这里才是用手机摄像头**读**凭证二维码，两条路完全不同。
+    @State private var showScanner = false
 
     var body: some View {
         Section(
@@ -330,6 +333,17 @@ private struct ImportSection: View {
                 HStack {
                     Spacer()
                     Text("粘贴凭证 JSON").bold()
+                    Spacer()
+                }
+            }
+
+            // 扫二维码导入：手机上省掉手抄 28 位十六进制
+            Button {
+                showScanner = true
+            } label: {
+                HStack {
+                    Spacer()
+                    Text("扫码导入").bold()
                     Spacer()
                 }
             }
@@ -381,6 +395,10 @@ private struct ImportSection: View {
                 }
             }
             .navigationViewStyle(.stack)
+        }
+        // 摄像头扫码：AVFoundation 全屏取景，扫到 JSON 立即导入并回显结果
+        .sheet(isPresented: $showScanner) {
+            ScanImportView(model: model)
         }
     }
 
