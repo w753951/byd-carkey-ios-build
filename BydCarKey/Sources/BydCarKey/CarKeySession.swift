@@ -1,0 +1,494 @@
+//
+//  CarKeySession.swift
+//  BydCarKey
+//
+//  统一门面：把链路、引擎、扫描调度、判定机、车辆状态串成一条可用流程。
+//
+//  典型用法：
+//  ```swift
+//  let session = CarKeySession()
+//  session.onLog = { print($0) }
+//  session.start()
+//  ```
+//
+//  === 数据流（严格按 spec_guard.md 的分工）===
+//  ```
+//  BydBleLink --扫描帧--> BleAutoGuard.onFrame(rssi:)
+//                              |
+//                              +--> BleAutoJudge.onSample(rssi:)   ← 平滑 + 判定都在这
+//                              |        |
+//                              |        +--> onVerdict  界面展示
+//                              |        +--> onAction   → BydKeyEngine.perform
+//                              |
+//                              +--> history（波形）
+//
+//  BydBleLink --通知帧--> BydKeyEngine.handleNotify --> CarStates.feed
+//  BleAutoGuard --onConnectRequest--> session 用缓存的 UUID 发起连接
+//  BleAutoGuard --scanControl--> session 启停 BydBleLink 扫描
+//  ```
+//
+
+import Foundation
+
+/// 会话对外事件。
+public enum SessionEvent {
+    /// 链路状态。
+    case link(LinkState)
+    /// 引擎状态。
+    case engine(EngineState)
+    /// 判定结论。
+    case verdict(Verdict)
+    /// 已发出动作。
+    case action(BydKeyCodes.Action)
+    /// 链式步骤。
+    case chainStep(ChainStepResult)
+    /// 车辆状态变化描述。
+    case carState(String)
+    /// 扫描档位。
+    case scanMode(ScanMode)
+    /// 日志。
+    case log(String)
+}
+
+/// 车钥匙会话门面。
+public final class CarKeySession {
+
+    // MARK: - 组成
+
+    public let config: BleTuneConfig
+    public let store: CarKeyStore
+    public let link: BydBleLink
+    public let guardEngine: BleAutoGuard
+    public let judge: BleAutoJudge
+    public let engine: BydKeyEngine
+    public let states: CarStates
+
+    // MARK: - 状态
+
+    /// 是否已启动。
+    public private(set) var running = false
+    /// 口袋检测。
+    private let pocket = PocketDetector.shared
+    /// 已缓存的设备 UUID（iOS 无 MAC，只能用 `CBPeripheral.identifier`）。
+    private var cachedPeripheralID: UUID?
+    /// 链路超时定时器。
+    private var connectTimeoutTimer: Timer?
+    /// 上一次链路是否可用（用于识别断开沿）。
+    private var wasLive = false
+    /// 断链补锁定时器。
+    private var catchUpTimer: Timer?
+
+    // MARK: - 回调
+
+    public var onEvent: ((SessionEvent) -> Void)?
+    /// 直接拿日志。
+    public var onLog: ((String) -> Void)? {
+        didSet {
+            Diag.sink = { [weak self] msg in
+                self?.onLog?(msg)
+                self?.onEvent?(.log(msg))
+            }
+        }
+    }
+
+    // MARK: - 初始化
+
+    public init(
+        config: BleTuneConfig = BleTuneConfig(),
+        store: CarKeyStore = CarKeyStore()
+    ) {
+        self.config = config
+        self.store = store
+        self.link = BydBleLink()
+        self.guardEngine = BleAutoGuard(config: config)
+        // 车况缓存必须三方共享：引擎写入，Judge 读门/锁/挡位，Session 对外快照。
+        let sharedStates = CarStates()
+        self.states = sharedStates
+        self.engine = BydKeyEngine(link: link, config: config,
+                                   store: store, states: sharedStates)
+        self.judge = BleAutoJudge(config: config, guardEngine: guardEngine,
+                                  states: sharedStates)
+
+        guardEngine.judge = judge
+        guardEngine.targetMac = store.mac()
+        wire()
+    }
+
+    private func wire() {
+        // ===== 链路（Session 是唯一持有者，事件再转发给引擎） =====
+        link.onStateChange = { [weak self] s in
+            guard let self = self else { return }
+            self.onEvent?(.link(s))
+            // 引擎要跟踪链路相位来做握手/重连判定
+            self.engine.onLinkPhase(s)
+            let live = s.isReady
+            let busy: Bool
+            switch s {
+            case .connecting, .discoveringServices, .discoveringCharacteristics, .subscribing:
+                busy = true
+            default:
+                busy = false
+            }
+            self.guardEngine.onLinkPhaseChanged(
+                live: live, busy: busy, now: self.now()
+            )
+            if !live && !busy {
+                self.cancelConnectTimeout()
+            }
+            // 断链延时补锁（spec §6.5）
+            if !live && !busy && self.wasLive {
+                self.scheduleCatchUpLock()
+            }
+            self.wasLive = live
+        }
+
+        link.onRssi = { [weak self] rssi in
+            guard let self = self else { return }
+            // 引擎自己也在轮询 RSSI；这里保证引擎的会话级记录被更新
+            self.engine.onLinkRssi(rssi)
+            self.feedRssi(rssi)
+        }
+
+        link.onDiscover = { [weak self] dev in
+            guard let self = self else { return }
+            // 记住目标设备 UUID
+            if self.cachedPeripheralID == nil {
+                self.cachedPeripheralID = dev.id
+            }
+            // 广播里的 RSSI 同样进判定流水线
+            self.feedRssi(dev.rssi)
+        }
+
+        // 收包必须交给引擎：它是唯一的协议解析者
+        link.onNotify = { [weak self] bytes in
+            self?.engine.onNotify(bytes)
+        }
+
+        link.onReady = { [weak self] _, _ in
+            self?.engine.onLinkReady()
+        }
+
+        link.onError = { msg in
+            Diag.log("[链路] 错误：\(msg)")
+        }
+
+        // ===== 扫描调度 =====
+        guardEngine.scanControl = { [weak self] start in
+            guard let self = self else { return }
+            if start {
+                self.link.startScan(withServiceFilter: !self.guardEngine.isFilterFallbackDone)
+            } else {
+                self.link.stopScan()
+            }
+        }
+
+        guardEngine.onConnectRequest = { [weak self] _, timeout in
+            guard let self = self else { return }
+            guard let id = self.cachedPeripheralID else {
+                Diag.log("[建连] 尚未发现目标设备，暂不建连")
+                return
+            }
+            self.link.connect(id)
+            self.startConnectTimeout(seconds: timeout)
+        }
+        guardEngine.onModeChange = { [weak self] mode in
+            self?.onEvent?(.scanMode(mode))
+        }
+
+        guardEngine.onConclusion = { [weak self] text in
+            self?.onEvent?(.carState(text))
+        }
+
+        // ===== 引擎 =====
+        engine.onStateChange = { [weak self] s in
+            self?.onEvent?(.engine(s))
+        }
+
+        // 连接态 RSSI 来自引擎的轮询（iOS 已连接后没有广播，只能主动读）
+        engine.onRssiSample = { [weak self] rssi, at in
+            guard let self = self else { return }
+            self.feedRssi(rssi, at: at)
+        }
+
+        // 引擎判定链路丢失 → 交给雷达做断链补锁
+        engine.onLinkLost = { [weak self] status in
+            guard let self = self else { return }
+            Diag.log("[会话] 引擎报告链路丢失 status=\(status)，触发断链补锁")
+            self.wasLive = true   // 让下一轮 idle 回调进入补锁分支
+        }
+
+        engine.onAuthResult = { [weak self] ok in
+            guard let self = self else { return }
+            if ok {
+                Diag.log("[会话] 数字钥匙认证通过，蓝牙直控可用")
+            } else {
+                Diag.log("[会话] 数字钥匙认证失败")
+            }
+        }
+
+        // 引擎重连需要 UUID，只有 Session 的扫描缓存知道
+        engine.requestReconnect = { [weak self] in
+            guard let self = self, let id = self.cachedPeripheralID else { return false }
+            self.link.connect(id)
+            self.startConnectTimeout(seconds: BleAutoGuard.Const.connectTimeoutLaterMs)
+            return true
+        }
+
+        // 引擎 RSSI 轮询需要知道当前是否处于近场/省电模式
+        engine.wantFastRssi = { [weak self] in
+            guard let self = self else { return false }
+            return self.guardEngine.wantFastRssi(now: self.now())
+        }
+        engine.slowRssi = { [weak self] in
+            guard let self = self else { return false }
+            return !self.guardEngine.wantFastRssi(now: self.now())
+        }
+        engine.reconnectAllowed = { [weak self] in
+            self?.guardEngine.reconnectAllowed() ?? false
+        }
+
+        // ===== 判定 =====
+        judge.onVerdict = { [weak self] v in
+            self?.onEvent?(.verdict(v))
+        }
+
+        judge.onAction = { [weak self] action in
+            guard let self = self else { return }
+            self.onEvent?(.action(action))
+            self.engine.perform(action)
+        }
+
+        judge.onChainStep = { [weak self] step in
+            self?.onEvent?(.chainStep(step))
+        }
+
+        judge.isAuthorized = { [weak self] in
+            self?.store.enabled ?? false
+        }
+
+        judge.isKeySwitchOn = { [weak self] in
+            self?.store.enabled ?? false
+        }
+
+        guardEngine.isAuthorized = { [weak self] in
+            self?.store.enabled ?? false
+        }
+
+        guardEngine.isKeySwitchOn = { [weak self] in
+            self?.store.enabled ?? false
+        }
+
+        guardEngine.isCredentialReady = { [weak self] in
+            self?.store.credential() != nil
+        }
+
+        // ===== 口袋 =====
+        pocket.onFlip = { [weak self] inPocket in
+            guard let self = self else { return }
+            self.guardEngine.distanceEngineRef.onPocketFlip(
+                inPocket: inPocket, now: self.now()
+            )
+        }
+    }
+
+    // MARK: - 启停
+
+    /// 启动会话。
+    ///
+    /// 依次：检查总开关 → 加载凭证 → 检查临时停车 → 激活蓝牙 → 启动扫描调度。
+    public func start() {
+        guard !running else { return }
+
+        guard store.enabled else {
+            Diag.log("[会话] 车钥匙总开关已关闭")
+            return
+        }
+        guard let cred = store.credential() else {
+            Diag.log("[会话] 凭证不完整，无法启动：\n\(store.describe())")
+            return
+        }
+        guard !store.tempParkActive(now: Date().timeIntervalSince1970) else {
+            Diag.log("[会话] 临时停车生效中，暂停自动功能")
+            return
+        }
+
+        running = true
+        link.activate()
+        pocket.start()
+
+        // 抑制源同步，顺序对齐 Android `BleAutoGuard.ensure()`：
+        //   StillPauseGuard.sync() → WifiPauseGuard.sync() → suppressionReason()
+        // 两者都必须在 startScan() 之前完成，否则首轮扫描不会被抑制。
+        StillPauseGuard.shared.sync()
+        WifiPauseGuard.shared.sync()
+
+        // 引擎先握手认证，拿到会话密钥
+        engine.start(credential: cred)
+
+        // 扫描调度接管：由 Guard 决定什么时候扫、扫多频
+        guardEngine.reset()
+        guardEngine.tempParkActive = false
+        guardEngine.startScan()
+
+        Diag.log("[会话] 已启动，模式=\(cred.mode.rawValue)，目标=\(guardEngine.targetMac)")
+    }
+
+    public func stop() {
+        running = false
+        cancelConnectTimeout()
+        catchUpTimer?.invalidate(); catchUpTimer = nil
+        guardEngine.stop()
+        pocket.stop()
+        engine.stop()
+        // 注销两个抑制源，避免离开会话后仍在轮询
+        WifiPauseGuard.shared.stop()
+        StillPauseGuard.shared.stop()
+        judge.resetSession(reason: "会话停止")
+        Diag.log("[会话] 已停止")
+    }
+
+    /// 手动执行一个动作（绕过自动判定）。
+    public func perform(_ action: BydKeyCodes.Action) {
+        engine.perform(action)
+        // 手动锁车要置闩锁，避免自动逻辑立刻推翻
+        if action == .lock {
+            judge.noteManualLock(now: now())
+        }
+    }
+
+    /// 立即复用最近一帧复判（例如界面切回前台）。
+    public func rejudge(reason: String) {
+        judge.rejudgeLast(reason: reason, now: now())
+    }
+
+    // MARK: - 生命周期事件（由宿主 App 调用）
+
+    /// 进入前台。
+    public func didBecomeActive() {
+        guard running else { return }
+        let t = now()
+        guardEngine.onScreenOn(now: t)
+        // 后台定时器会被系统合并，回到前台立刻补一次判定
+        rejudge(reason: "回到前台")
+    }
+
+    /// 退到后台。
+    public func didEnterBackground() {
+        guard running else { return }
+        guardEngine.onScreenOff(now: now())
+    }
+
+    /// 系统报告屏幕熄灭。
+    public func screenDidTurnOff() {
+        guardEngine.onScreenOff(now: now())
+    }
+
+    /// 系统报告屏幕点亮。
+    public func screenDidTurnOn() {
+        guardEngine.onScreenOn(now: now())
+    }
+
+    /// 检测到手机运动（iOS 无静止传感器的可靠替代）。
+    public func motionDetected() {
+        guard running else { return }
+        guardEngine.injectedStill = false
+        guardEngine.noteMotionWake(now: now())
+    }
+
+    /// 静止状态注入。
+    public func setStill(_ still: Bool) {
+        guardEngine.injectedStill = still
+        if !still { guardEngine.noteStillResumed(now: now()) }
+    }
+
+    /// WiFi 暂停状态同步。
+    ///
+    /// `nil` 表示「交给 `WifiPauseGuard` 自己判定」—— 这是默认且推荐的方式，
+    /// 与 Android 侧 `suppressionReason()` 直接调 `WifiPauseGuard.paused()` 一致。
+    ///
+    /// 传入具体的 `Bool` 只在测试或外部已自行判定时使用，
+    /// 会覆盖守卫的内部判定。
+    public func setWifiPaused(_ paused: Bool?) {
+        guardEngine.injectedWifiPaused = paused
+    }
+
+    /// 同步 WiFi 守卫状态（注册/注销 + 迁移旧列表）。
+    ///
+    /// 对应 `BleAutoGuard.ensure()` 里对 `WifiPauseGuard.sync()` 的调用。
+    public func syncWifiPause() {
+        WifiPauseGuard.shared.sync()
+    }
+
+    // MARK: - 内部
+
+    /// RSSI 统一入口。噪声过滤后交给 Guard。
+    private func feedRssi(_ rssi: Int, at: TimeInterval? = nil) {
+        guard rssi != 0, rssi != 127 else { return }
+        guard running else { return }
+        guardEngine.onFrame(rssi: rssi, at: at ?? now())
+    }
+
+    private func startConnectTimeout(seconds: TimeInterval) {
+        cancelConnectTimeout()
+        connectTimeoutTimer = Timer.scheduledTimer(
+            withTimeInterval: max(seconds, 1), repeats: false
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            guard !self.link.state.isReady else { return }
+            Diag.log("[建连] 超时 \(Int(seconds))s，断开重试")
+            self.link.disconnect()
+            self.guardEngine.restartScanAfterGap()
+        }
+    }
+
+    private func cancelConnectTimeout() {
+        connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
+    }
+
+    /// 排定断链延时补锁。链路若在此前恢复则自动作废。
+    private func scheduleCatchUpLock() {
+        catchUpTimer?.invalidate()
+        catchUpTimer = Timer.scheduledTimer(
+            withTimeInterval: BleAutoJudge.Const.linkLostCatchUpDelayMs, repeats: false
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            guard self.running else { return }
+            // 期间只要链路恢复就放弃补锁
+            guard !self.link.state.isReady else {
+                Diag.log("[补锁] 链路已自行恢复，放弃补锁")
+                return
+            }
+            self.judge.catchUpLockAfterLinkLost(now: self.now())
+        }
+    }
+
+    private func now() -> TimeInterval {
+        ProcessInfo.processInfo.systemUptime
+    }
+
+    // MARK: - 诊断
+
+    /// 生成一份完整诊断快照。
+    public func diagnosticSnapshot() -> String {
+        let t = now()
+        let th = judge.thresholds(now: t)
+        return """
+        === 会话诊断 ===
+        运行: \(running)
+        链路: \(link.state.description)
+        引擎: \(engine.state.description)
+        档位: \(guardEngine.modeDescription(now: t))
+        采集: \(guardEngine.conclusionText(now: t))
+        口袋: \(pocket.strategy.rawValue) / \(guardEngine.distanceEngineRef.pocketStateDescription())
+        门限: 进 \(th.enter) / 出 \(th.exit) dBm
+        判定: \(judge.judgedValue.map(String.init) ?? "—")（安全区 \(judge.isInSafeZone ? "是" : "否")）
+        补偿: 解锁 \(guardEngine.distanceEngineRef.unlockPocketCompDb()) / 上锁 \(guardEngine.distanceEngineRef.lockPocketCompDbValue()) dB
+        样点: \(guardEngine.distanceEngineRef.sampleCount)
+        车门: \(states.doorsDescription(now: t))
+        座舱: \(states.cabinVerdict)
+
+        === 凭证 ===
+        \(store.describe())
+        """
+    }
+}

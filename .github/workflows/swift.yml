@@ -1,0 +1,101 @@
+name: Swift Build & Test
+
+# 目的：在没有本地 Swift 工具链的机器上，借 GitHub 托管的 macOS runner 做一次真实编译。
+# 触发：手动 / push / PR。
+#
+# 只用 macos-15 + Xcode 16.2 一个组合：
+#   1) 它的 Swift 6 编译器以 Swift 5 语言模式编译，是要求最严的一套，
+#      能过这里基本也能过 Xcode 15.4；
+#   2) 之前双矩阵运行时 macos-14 反复被排队顶成 cancelled，
+#      私有仓库的 Actions 额度全耗在等待上，没有收益。
+# 等这里全绿后再手动开 macos-14 交叉验证。
+
+on:
+  # 只保留手动触发。日常 push 由 ios-ipa.yml 统一承接（它内部已经跑了
+  # swift test），两个 workflow 都挂 push 会让每私人仓库 Actions 额度
+  # 被同一次改动消耗两遍，而 runner 排队时间远大于编译时间。
+  workflow_dispatch:
+
+# 同一分支只保留最新一次运行，避免连续 push 时旧 run 占着 runner 排队。
+concurrency:
+  group: swift-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: macos-15 / Xcode 16.2
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        working-directory: BydCarKey
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 选择 Xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s "/Applications/Xcode_16.2.app" || \
+          sudo xcode-select -s "/Applications/Xcode.app"
+          xcodebuild -version
+          swift --version
+
+      - name: 编译（调试）
+        id: build_debug
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          swift build -v 2>&1 | tee build-debug.log
+
+      - name: 编译（发布）
+        id: build_release
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          swift build -c release -v 2>&1 | tee build-release.log
+
+      - name: 运行测试
+        id: test
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          swift test -v 2>&1 | tee test.log
+
+      - name: 汇总错误
+        if: always()
+        run: |
+          echo "===== 编译错误汇总 ====="
+          for f in build-debug.log build-release.log test.log; do
+            if [ -f "$f" ]; then
+              echo "----- $f -----"
+              grep -E "error:" "$f" | sort -u || echo "(无 error 行)"
+            fi
+          done
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-build
+          path: |
+            BydCarKey/build-debug.log
+            BydCarKey/build-release.log
+            BydCarKey/test.log
+          if-no-files-found: warn
+
+      - name: 判定结果
+        if: always()
+        run: |
+          fail=0
+          [ "${{ steps.build_debug.outcome }}" = "success" ] || fail=1
+          [ "${{ steps.build_release.outcome }}" = "success" ] || fail=1
+          [ "${{ steps.test.outcome }}" = "success" ] || fail=1
+          if [ "$fail" = "0" ]; then
+            echo "RESULT: ALL GREEN"
+          else
+            echo "RESULT: FAILED (看上面 error: 行与 artifacts 日志)"
+            exit 1
+          fi

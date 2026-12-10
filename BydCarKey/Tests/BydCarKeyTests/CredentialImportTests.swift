@@ -1,0 +1,275 @@
+//
+//  CredentialImportTests.swift
+//  BydCarKeyTests
+//
+//  Android 凭证导入的单测。
+//
+//  === 关键回归点 ===
+//  用户的真实凭证是 `ble_watch_pwd = 0A1B2C3D4E5F60718293A4B5C6D7`
+//  （28 位十六进制 = 14 字节载荷）。Android 侧**直接 hex 解码**这段，
+//  绝不再 MD5。早期 iOS 版本对每个候选都做 MD5，导致口令帧完全错误、
+//  车端拒绝握手。这组测试把这个行为钉死。
+//
+
+import XCTest
+@testable import BydCarKey
+@testable import BydCarKeyCrypto
+
+final class CredentialImportTests: XCTestCase {
+
+    /// 用户的真实凭证（脱敏保留结构，值取自 MuMu 运行时）。
+    private let realJSON = """
+    {
+      "legacy": {
+        "ble_target_mac": "AA:BB:CC:DD:EE:FF",
+        "ble_watch_pwd": "0A1B2C3D4E5F60718293A4B5C6D7",
+        "ble_watch_user_id": "13800138000",
+        "ble_watch_vin": "LVTEST00000000001",
+        "carkey_mode": "legacy"
+      },
+      "cloud_session": {
+        "watch_imei": "dGVzdC13YXRjaC1pbWVpLXBsYWNlaG9sZGVyLXZhbHVlLTMyYnk=",
+        "sign_token": "dGVzdC1zaWduLXRva2VuLXBsYWNlaG9sZGVyLXZhbHVlLTMyYnk=",
+        "encry_token": "dGVzdC1lbmNyeS10b2tlbi1wbGFjZWhvbGRlci12YWx1ZS0zMmJ5",
+        "app_channel": "99",
+        "identifier": "1000000000000000001",
+        "identifier_type": "0",
+        "objective": "LVTEST00000000001",
+        "vehicle_brand": "1",
+        "app_version": "580",
+        "soft_type": "0",
+        "terminal_type": "1",
+        "pass_word": "0123456789ABCDEF0123456789ABCDEF",
+        "auto_type": "秦L DM-i",
+        "energy_type": "2",
+        "tbox_version": "3",
+        "plate": "测A00000",
+        "model": "秦L DM-i",
+        "time_base": 1645
+      },
+      "dk": {
+        "ble_dk_key": null,
+        "ble_dk_src": "",
+        "ble_key_no": null
+      }
+    }
+    """
+
+    // MARK: - 完整包导入
+
+    /// 导入完整包后老协议三件套必须齐备。
+    func testImportRealBundle() {
+        let store = CarKeyStore(suiteName: "test.import.real")
+        store.revokeAll()
+        defer { store.revokeAll() }
+
+        let rep = CredentialImport.apply(json: realJSON, to: store)
+
+        XCTAssertEqual(store.mac(), "AA:BB:CC:DD:EE:FF")
+        XCTAssertEqual(store.vin(), "LVTEST00000000001")
+        XCTAssertEqual(store.uid11(), "13800138000")
+        XCTAssertEqual(store.mode(), .legacy)
+        XCTAssertTrue(rep.legacyReady, "老协议凭证应完整")
+        XCTAssertFalse(rep.dkReady, "此车 DK 为 null，不应判定就绪")
+    }
+
+    /// **核心回归断言**：28 位十六进制必须直接解码成 14 字节，
+    /// 不能被 MD5。
+    func testPwd14IsDirectHexDecodeNotMd5() {
+        let store = CarKeyStore(suiteName: "test.import.pwd")
+        store.revokeAll()
+        defer { store.revokeAll() }
+
+        CredentialImport.apply(json: realJSON, to: store)
+
+        let pwd = store.pwd14()
+        XCTAssertEqual(pwd.count, 14, "必须是 14 字节")
+
+        // 直接 hex 解码的期望值
+        let expect: [UInt8] = [
+            0x0A, 0x1B, 0x2C, 0x3D, 0x4E, 0x5F, 0x60,
+            0x71, 0x82, 0x93, 0xA4, 0xB5, 0xC6, 0xD7,
+        ]
+        XCTAssertEqual(pwd, expect, "应为 28 hex 的直接解码结果")
+
+        // 反证：绝不能等于原文的 MD5 前 14 字节
+        let md5 = WatchCipher.md5Hex("0A1B2C3D4E5F60718293A4B5C6D7")
+        let md5Bytes = Array(try! Bytes.fromHex(md5).prefix(14))
+        XCTAssertNotEqual(pwd, md5Bytes, "不能对 ble_watch_pwd 再做 MD5")
+    }
+
+    /// 密码来源要如实报告为 hex。
+    func testPwdSourceReported() {
+        let store = CarKeyStore(suiteName: "test.import.src")
+        store.revokeAll()
+        defer { store.revokeAll() }
+        CredentialImport.apply(json: realJSON, to: store)
+        XCTAssertEqual(store.pwdSource(), "ble_watch_pwd(hex)")
+    }
+
+    /// `hasLegacy` 应为真，`key()` 能产出可用凭证。
+    func testKeyProduced() {
+        let store = CarKeyStore(suiteName: "test.import.key")
+        store.revokeAll()
+        defer { store.revokeAll() }
+        CredentialImport.apply(json: realJSON, to: store)
+
+        XCTAssertTrue(store.hasLegacy)
+        XCTAssertNotNil(store.key())
+        XCTAssertNotNil(store.credential())
+    }
+
+    // MARK: - 云会话提取
+
+    /// 同一份 JSON 里能抽出云会话。
+    func testWatchSessionExtracted() {
+        let s = CredentialImport.watchSession(from: realJSON)
+        XCTAssertNotNil(s)
+        XCTAssertEqual(s?.watchImei, "dGVzdC13YXRjaC1pbWVpLXBsYWNlaG9sZGVyLXZhbHVlLTMyYnk=")
+        XCTAssertEqual(s?.objective, "LVTEST00000000001")
+        XCTAssertEqual(s?.appChannel, "99")
+        XCTAssertEqual(s?.passWord, "0123456789ABCDEF0123456789ABCDEF")
+        XCTAssertEqual(s?.timeBase, 1645)
+        XCTAssertNoThrow(try s?.validate(), "真实会话应通过校验")
+    }
+
+    // MARK: - 扁平输入
+
+    /// 只给扁平的会话（没有 legacy 包裹）也要能解析。
+    func testFlatSessionInput() {
+        let flat = """
+        {"watch_imei":"w","identifier":"1","objective":"VIN1",
+         "pass_word":"P","app_channel":"99","time_base":7}
+        """
+        let s = CredentialImport.watchSession(from: flat)
+        XCTAssertEqual(s?.watchImei, "w")
+        XCTAssertEqual(s?.objective, "VIN1")
+        XCTAssertEqual(s?.timeBase, 7)
+    }
+
+    // MARK: - 缺字段
+
+    /// 缺 UID → 老协议不就绪，但不崩。
+    func testMissingUid() {
+        let json = """
+        {"legacy":{"ble_target_mac":"AA:BB:CC:DD:EE:FF",
+         "ble_watch_pwd":"0A1B2C3D4E5F60718293A4B5C6D7",
+         "ble_watch_vin":"V","carkey_mode":"legacy"}}
+        """
+        let store = CarKeyStore(suiteName: "test.import.nouid")
+        store.revokeAll()
+        defer { store.revokeAll() }
+
+        let rep = CredentialImport.apply(json: json, to: store)
+        XCTAssertFalse(rep.legacyReady, "缺 11 位标识不应就绪")
+        XCTAssertEqual(store.mac(), "AA:BB:CC:DD:EE:FF", "其他字段仍应写入")
+    }
+
+    /// 缺密码 → 不就绪。
+    func testMissingPassword() {
+        let json = """
+        {"legacy":{"ble_target_mac":"AA:BB:CC:DD:EE:FF",
+         "ble_watch_user_id":"13800138000",
+         "ble_watch_vin":"V","carkey_mode":"legacy"}}
+        """
+        let store = CarKeyStore(suiteName: "test.import.nopwd")
+        store.revokeAll()
+        defer { store.revokeAll() }
+
+        let rep = CredentialImport.apply(json: json, to: store)
+        XCTAssertFalse(rep.legacyReady)
+        XCTAssertFalse(store.hasPassword())
+    }
+
+    /// 垃圾输入返回空报告，不崩。
+    func testGarbageInput() {
+        let store = CarKeyStore(suiteName: "test.import.bad")
+        store.revokeAll()
+        defer { store.revokeAll() }
+        let rep = CredentialImport.apply(json: "not json", to: store)
+        XCTAssertFalse(rep.legacyReady)
+        XCTAssertFalse(rep.steps.isEmpty, "应给出失败说明")
+    }
+
+    // MARK: - 非 28 hex 的兜底
+
+    /// 非 28 hex 的密码按明文处理（走 MD5 兜底），来源标注应变化。
+    func testPlainPasswordFallback() {
+        let json = """
+        {"legacy":{"ble_target_mac":"AA:BB:CC:DD:EE:FF",
+         "ble_watch_pwd":"mypassword",
+         "ble_watch_user_id":"13800138000",
+         "ble_watch_vin":"V","carkey_mode":"legacy"}}
+        """
+        let store = CarKeyStore(suiteName: "test.import.plain")
+        store.revokeAll()
+        defer { store.revokeAll() }
+
+        CredentialImport.apply(json: json, to: store)
+        XCTAssertEqual(store.pwdSource(), "carkey_pwd(md5)")
+        XCTAssertEqual(store.pwd14().count, 14)
+    }
+
+    // MARK: - DK 兜底
+
+    /// 有效 DK 会被写入，并置 DK 就绪。
+    func testValidDkImported() {
+        let dk = String(repeating: "AB", count: 16)  // 32 hex
+        let json = """
+        {"legacy":{"ble_target_mac":"AA:BB:CC:DD:EE:FF",
+         "ble_watch_user_id":"13800138000","ble_watch_vin":"V",
+         "carkey_mode":"dk"},
+         "dk":{"ble_dk_key":"\(dk)","ble_key_no":"12345"}}
+        """
+        let store = CarKeyStore(suiteName: "test.import.dk")
+        store.revokeAll()
+        defer { store.revokeAll() }
+
+        let rep = CredentialImport.apply(json: json, to: store)
+        XCTAssertTrue(rep.dkReady)
+        XCTAssertEqual(store.dkHex(), dk)
+        XCTAssertEqual(store.keyNo(), 12345)
+        XCTAssertEqual(store.mode(), .dk)
+    }
+
+    /// 全零 DK 视为无效，不得写入。
+    func testZeroDkRejected() {
+        let json = """
+        {"dk":{"ble_dk_key":"00000000000000000000000000000000"}}
+        """
+        let store = CarKeyStore(suiteName: "test.import.zerodk")
+        store.revokeAll()
+        defer { store.revokeAll() }
+
+        let rep = CredentialImport.apply(json: json, to: store)
+        XCTAssertFalse(rep.dkReady)
+        XCTAssertTrue(store.dkHex().isEmpty, "全零 DK 不应写入")
+    }
+
+    // MARK: - 模板
+
+    /// 模板必须是合法 JSON 且含两个顶层键。
+    func testTemplateIsValid() {
+        let t = CredentialImport.templateJSON(vin: "VIN1", mac: "AA:BB:CC:DD:EE:FF")
+        guard let d = t.data(using: .utf8),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+        else {
+            return XCTFail("模板不是合法 JSON")
+        }
+        XCTAssertNotNil(o["legacy"])
+        XCTAssertNotNil(o["cloud_session"])
+        let legacy = o["legacy"] as? [String: Any]
+        XCTAssertEqual(legacy?["ble_watch_vin"] as? String, "VIN1")
+        XCTAssertEqual(legacy?["ble_target_mac"] as? String, "AA:BB:CC:DD:EE:FF")
+    }
+
+    /// 模板可直接喂回 apply 而不崩（虽然不完整）。
+    func testTemplateRoundTrip() {
+        let store = CarKeyStore(suiteName: "test.import.tpl")
+        store.revokeAll()
+        defer { store.revokeAll() }
+        let t = CredentialImport.templateJSON()
+        let rep = CredentialImport.apply(json: t, to: store)
+        XCTAssertFalse(rep.legacyReady, "空模板不应就绪")
+    }
+}

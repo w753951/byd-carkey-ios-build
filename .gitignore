@@ -1,0 +1,29 @@
+# XcodeGen 生成物，不要提交
+BydCarKeyApp.xcodeproj/
+*.xcworkspace/
+**/xcuserdata/
+DerivedData/
+build/
+Payload/
+*.xcarchive
+
+# SwiftPM 构建缓存
+.build/
+.swiftpm/
+Package.resolved
+
+# 编译产物与日志
+*.o
+*.d
+*.swiftmodule
+*.swiftdoc
+*.ipa
+*.zip
+*_log*.txt
+_log*.txt
+test.log
+archive.log
+
+# 系统垃圾
+.DS_Store
+Thumbs.db

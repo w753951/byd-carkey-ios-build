@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      仅声明读取 WiFi 名称的能力，用于「在指定 WiFi 下暂停自动上锁」。
+
+      刻意不写 application-identifier / team-identifier / platform-application：
+      本 App 走 ad-hoc 签名 + TrollStore 安装，这三个键由 TrollStore 安装时
+      自行补齐。若在这里硬写一个假的 team，反而会导致安装器校验失败。
+
+      XinaA15 是内核级越狱（amfid 已打补丁），因此这条 entitlement
+      即使没有描述文件背书也会被系统认可，SSID 能读出来。
+      万一某台设备读不到，WifiPauseGuard 会返回空串并安全降级为「不暂停」，
+      不会影响其它功能。
+    -->
+    <key>com.apple.developer.networking.wifi-info</key>
+    <true/>
+</dict>
+</plist>
