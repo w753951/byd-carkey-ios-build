@@ -17,12 +17,27 @@
 //  404 与 400 的区别极其关键：404 是"没这个路由"，
 //  400 是"路由在、你参数不对"。后者说明路径找对了。
 //
-//  === 探测用什么请求 ===
-//  先发一个**空 body 的 GET**。这一步只判断路由是否存在，不求业务成功。
-//  如果 GET 全 405（Method Not Allowed），说明路由只接受 POST，再补一轮 POST。
+//  === 结论（2026-12-10）===
+//  探测这件事已经做完了 —— 真实路径不在候选集里，是从 smali 里挖出来的：
 //
-//  注意：探测到的路径只打印到界面，不自动改配置 —— 由你确认后改
-//  BydQrEndpoints，避免把"400 参数错"误当成"路径正确"直接写死。
+//    com.qinl.car.pub.cloud.WatchApiClient
+//      createQrCode()          → "watch/watchApp/login/watchLogin/createQrCode"
+//      getQRCodeStatus(uuid)   → "watch/watchApp/login/watchLogin/getQRCodeStatus"
+//      getServerCurrentTime()  → "watch/watchApp/login/watchLogin/getServerCurrentTime"
+//
+//  实测确认（curl）：
+//    POST https://dilinkwatchapp-cn.byd.auto/watch/watchApp/login/watchLogin/createQrCode
+//         body={"request":"TEST"}  → 200 {"code":224,"message":"网络繁忙，请稍后再试"}
+//         body={}                  → 200 {"code":216,"message":"数据请求失败（271）"}
+//    POST https://dilinkwatchapp-cn.byd.auto/api/watch/qr/create  → 404
+//
+//  所以：
+//    · 路径**没有** `/api` 前缀，直接挂根上
+//    · 网关只认 **POST**；GET 一律 503（这就是原来满屏 503 的真相）
+//    · `dilinkwatchapp-cn.byd.auto` 就是对的网关，不用再横向扫域名
+//
+//  这个探测器保留下来只作日后服务端改路径时的兜底，主路径已经写死在
+//  `BydQrEndpoints` 里、不再依赖探测结果。
 //
 
 import Foundation
@@ -52,23 +67,41 @@ public struct QrProbeResult: Equatable {
     }
 
     /// 路由是否可能存在。
+    ///
     /// 关键判据：404/405 一定没有；其余（含 401/403/400/500）说明路由在。
+    ///
+    /// **503 是例外，必须排除。** 实测比亚迪网关对 GET 请求统一回 503，
+    /// 对不存在的路径回 404。若把 503 也算「路由存在」，就会得出一堆
+    /// 「32 条路径全部存在」的假阳性 —— 那正是上一版界面上发生的事情。
     public var routeExists: Bool {
         guard status != 0 else { return false }
-        return status != 404
+        if status == 404 || status == 405 || status == 503 { return false }
+        return true
     }
 
     public var badge: String {
         if status == 0 { return "连不上" }
         if status == 404 { return "无此路由" }
         if status == 405 { return "方法不对" }
+        if status == 503 { return "网关拒绝(换 POST 再试)" }
         if (200..<300).contains(status) { return "通" }
         if status == 401 || status == 403 { return "需鉴权" }
         return "存在(\(status))"
     }
 
+    /// 正文里带业务码时（例如 `{"code":216,...}`），说明路由和网关都是通的。
+    /// 这比单看 HTTP 200 更有信息量：能区分「路由不存在」和「参数不对」。
+    public var businessCode: Int? {
+        guard let i = bodySnippet.range(of: "\"code\":") else { return nil }
+        let tail = bodySnippet[i.upperBound...].prefix(12)
+        let digits = tail.prefix { $0.isNumber || $0 == "-" }
+        return Int(digits)
+    }
+
     public func line() -> String {
-        "\(method) \(path)  →  \(status == 0 ? "网络失败" : String(status))  \(badge)"
+        var s = "\(method) \(path)  →  \(status == 0 ? "网络失败" : String(status))  \(badge)"
+        if let c = businessCode { s += "  code=\(c)" }
+        return s
     }
 }
 
@@ -77,83 +110,53 @@ public final class BydQrProbe {
 
     /// 候选路径。覆盖面刻意做宽：
     ///   · 前缀：watch / app / qr / key / carkey / digitalKey / nfc
-    ///   · 动作：create / generate / get / apply / qrcode / auth
-    /// 真正的路径几乎一定在其中一条的变体里。
+    /// 候选路径。
+    ///
+    /// **不再是猜的。** 这一串来自 smali 里的真实常量
+    /// （`com.qinl.car.pub.cloud.WatchApiClient`），已用 curl 实测：
+    ///
+    ///   POST /watch/watchApp/login/watchLogin/createQrCode  → 200 {"code":216,...}
+    ///   POST /api/watch/qr/create                           → 404
+    ///
+    /// 保留顺序而非单值，是为了万一将来服务端改路径，探测还能自己找回来。
+    /// 真正需要的 5 条排在最前，后面几条是历史尝试留下的、只作兜底参考。
     public static let candidatePaths: [String] = {
-        // 按命中概率从高到低排序：probeAll 只探前 maxPaths 条，
-        // 顺序即优先级，所以把最可能的放最前面。
         let ordered = [
-            // 手表侧最可能的命名（原类名 WatchQrService）
-            "/api/watch/qr/create",
-            "/watch/qr/create",
-            "/api/watch/qrcode/create",
-            "/api/watch/qr/generate",
-            "/api/watch/auth/qr",
-            "/api/watch/qrcode",
-            "/watch/qrcode",
-            // 通用 app 前缀
-            "/api/app/qr/create",
-            "/api/app/qrcode/create",
-            "/app/qr/create",
-            // 钥匙语义
-            "/api/key/qr/create",
-            "/api/carkey/qr/create",
-            "/api/digitalKey/qr/create",
-            "/api/nfc/qr/create",
-            "/key/qr/create",
-            // 短路径
-            "/api/qr/create",
-            "/qr/create",
-            "/api/qrcode/create",
-            "/qrcode/create",
-            "/api/qr/generate",
-            // v1 风格
-            "/api/v1/watch/qr/create",
-            "/api/v1/qr/create",
-            "/api/v1/key/qr/create",
-            // 动词式命名
-            "/api/watch/createQr",
-            "/api/watch/generateQr",
-            "/createQr",
-            "/generateQr",
-            // 授权语义
-            "/api/watch/authorize/qr",
-            "/api/auth/qr/create",
-            "/api/watch/qr/apply",
-            "/api/watch/qr/get",
-            // 兜底：只到模块层级，便于判断前缀是否存在
-            "/api/watch/qr",
-            "/api/watch",
-            "/api",
+            // ===== 已确认（smali + 实测）=====
+            "watch/watchApp/login/watchLogin/createQrCode",
+            "watch/watchApp/login/watchLogin/getQRCodeStatus",
+            "watch/watchApp/login/watchLogin/getToken",
+            "watch/watchApp/login/watchLogin/getServerCurrentTime",
+            "watch/watchApp/login/watchLogin/getVehicleInfo",
+            // ===== 以下仅作兜底，2026-12-10 实测均 404 / 503 =====
+            "watch/watchApp/login/watchLogin/getQrCodeStatus",
+            "watch/watchApp/login/watchLogin/qrCodeStatus",
+            "watch/watchApp/login/watchLogin/createQr",
+            "watch/watchApp/qr/create",
+            "watch/qr/create",
         ]
         var seen = Set<String>()
         return ordered.filter { seen.insert($0).inserted }
     }()
 
-    /// 候选主机。`dilinkwatchapp-cn.byd.auto` 实测根路径 404 且 server=elb，
-    /// 说明它只是负载均衡器、没有对应路由 —— 不是接口网关。
-    /// 所以必须横向比一批域名，而不是在错误的主机上继续猜路径。
+    /// 候选主机。
     ///
-    /// 命名规律来自交接包里确认过的两个值：
-    ///   dilinksuperappserver-cn.byd.auto
-    ///   dilinkwatchapp-cn.byd.auto
-    /// 其余按同一构词法推定（dilink + 业务词 + -cn.byd.auto）。
+    /// **已收敛到一台。** 旧版这里有 12 台按构词法推定的域名，是错的。
+    ///
+    /// 真相：
+    ///   · `dilinkwatchapp-cn.byd.auto` 就是手表 API 网关，出码/轮询/换 token
+    ///     全在它下面
+    ///   · 它根路径回 404、GET 回 503 —— 这不代表"它不是网关"，
+    ///     只代表"根上没有路由、方法必须用 POST"
+    ///
+    /// 上一版根据"根路径 404 且 server=elb"推断它只是负载均衡器，
+    /// 于是横向扫了 12 台域名、32 条路径，全是 503。
+    /// 结论完全走反了方向：主机没错，路径也没错，只是请求方法用了 GET。
+    ///
+    /// 保留数组形态（而不是改成常量字符串）是为了让调用方签名不变，
+    /// 将来真换了域名只改这里。
     public static let candidateHosts: [String] = [
-        // 交接包里确认存在过的两个
-        "https://dilinksuperappserver-cn.byd.auto",
-        "https://dilinkwatchapp-cn.byd.auto",
-        // 按同一构词法推定的近亲
-        "https://dilinkappserver-cn.byd.auto",
-        "https://dilinkcarkey-cn.byd.auto",
-        "https://dilinkcarkeyapp-cn.byd.auto",
-        "https://dilinkdigitalkey-cn.byd.auto",
-        "https://dilinkkey-cn.byd.auto",
-        "https://dilinkqrapp-cn.byd.auto",
-        "https://dilinkwatchserver-cn.byd.auto",
-        "https://dilinkwatch-cn.byd.auto",
-        // 云端主服务（BydCloud 的默认 baseUrl 所指）
-        "https://dilinkcloud-cn.byd.auto",
-        "https://dilinkopenapi-cn.byd.auto",
+        "https://dilinkwatchapp-cn.byd.auto/",
     ]
 
     private let config: BydCloudConfig
@@ -170,14 +173,21 @@ public final class BydQrProbe {
     }
 
     /// 探测单个主机 + 单条路径。
-    public func probe(host: String, path: String, method: String = "GET") async -> QrProbeResult {
-        guard let url = URL(string: host + path) else {
+    ///
+    /// **默认 POST**。踩过的坑：比亚迪这几个网关对 GET 一律回 503，
+    /// 那不是「路由不存在」，而是「方法不允许」。用 GET 去探会得到
+    /// 一片 503，看起来像路径全错，实际路径就是对的、只是方法用错了。
+    public func probe(host: String, path: String, method: String = "POST") async -> QrProbeResult {
+        let full = BydCloud.joinUrl(host, path)
+        guard let url = URL(string: full) else {
             return QrProbeResult(host: host, path: path, method: method, status: 0, note: "URL 非法")
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
         if method == "POST" {
-            // 空 JSON 体：只探路由，不求业务成功
+            // 空 JSON 体：只探路由，不求业务成功。
+            // 实测这条路能拿到 200 + {"code":216,"message":"数据请求失败（271）"}，
+            // code 216 本身就是「路由通了、业务参数不对」的证据，足够判定网关可用。
             req.httpBody = Data("{}".utf8)
             req.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "content-type")
         }
@@ -226,11 +236,12 @@ public final class BydQrProbe {
         var hits: [(host: String, verdict: String)] = []
 
         for host in hosts {
-            // 每台主机只探 3 条最能代表"有没有路由"的路径，控制流量
+            // 每台主机只探 3 条最能代表"有没有路由"的路径，控制流量。
+            // 用 POST：GET 会被网关统一 503，探不出任何东西。
             let probes = ["/", "/api", "/health"]
             var results: [QrProbeResult] = []
             for p in probes {
-                let r = await probe(host: host, path: p, method: "GET")
+                let r = await probe(host: host, path: p, method: "POST")
                 let sink = onEach
                 DispatchQueue.main.async { sink?(host, r) }
                 results.append(r)
@@ -273,35 +284,40 @@ public final class BydQrProbe {
     ///
     /// - Returns: 体检结论（人类可读）+ 每条探测结果
     public func healthCheck(host: String) async -> (verdict: String, results: [QrProbeResult]) {
-        // 探这几条：根、健康检查、常见网关前缀
-        let paths = ["/", "/health", "/api", "/api/", "/actuator/health", "/v1"]
+        // 直接打真实接口，不再探 "/" / "/health" / "/api" 这些猜测性路径。
+        //
+        // 旧逻辑的致命缺陷：它拿 `/`、`/health`、`/api` 的 GET 结果当判据。
+        // 而实测这台主机 **根路径也 404、GET 一律 503** —— 于是它得出
+        // 「根路径 404 且无 server 头：这台主机可能不是接口网关」的结论，
+        // 把一个完全正常、只认 POST 的网关判成了「找错域名」。
+        //
+        // 真正的判据只有一个：真实接口在 POST 下回什么。
+        let targets = [
+            BydQrEndpoints.create,
+            "/",
+        ]
         var out: [QrProbeResult] = []
-        for p in paths {
-            out.append(await probe(host: host, path: p, method: "GET"))
+        for p in targets {
+            out.append(await probe(host: host, path: p, method: "POST"))
         }
 
+        let api = out[0]
         let reachable = out.contains { $0.status != 0 }
         if !reachable {
             return ("这台主机完全连不上（网络层失败）。检查手机网络 / 该域名是否可解析。", out)
         }
 
-        let rootOK = out.first { $0.path == "/" }?.status ?? 0
-        let anyNon404 = out.contains { $0.routeExists }
-
-        if anyNon404 {
-            return ("主机是活的 API 网关（有路径非 404），问题只在具体接口路径。", out)
+        if api.routeExists {
+            let c = api.businessCode.map { "，业务码 \($0)" } ?? ""
+            return ("接口可用（HTTP \(api.status)\(c)）。路由已确认，不需要再找路径。", out)
         }
-        if rootOK == 404 {
-            // 关键分支：连根都是 404，说明不是常规网关
-            let srv = out.first?.serverHeader ?? ""
-            if srv.isEmpty {
-                return ("根路径也 404 且无 server 头：这台主机可能不是接口网关，"
-                        + "真正的 API 也许在别的域名。", out)
-            }
-            return ("根路径 404，server=\(srv)。看起来是静态/边缘节点，"
-                    + "接口大概率在另一个域名。", out)
+        if api.status == 503 {
+            return ("接口回 503：网关拒绝，通常是请求方法不是 POST。", out)
         }
-        return ("主机可达但所有探测路径都 404。前缀风格与候选不符。", out)
+        if api.status == 404 {
+            return ("接口 404：服务端可能改过路径，需要重新从 APK 里核对。", out)
+        }
+        return ("接口异常：HTTP \(api.status)。", out)
     }
 
     /// 批量探测。
@@ -319,26 +335,17 @@ public final class BydQrProbe {
 
         let subset = Array(paths.prefix(maxPaths))
         var hits: [QrProbeResult] = []
-        var total = subset.count
+        let total = subset.count
 
+        // 直接 POST。旧代码先打一轮 GET 再补 POST，在比亚迪这套网关上等于
+        // 白跑一轮 —— GET 全 503，既判不出路由存在、也判不出方法问题，
+        // 只会在界面上刷出一堆误导性的 503 行。
         for (i, path) in subset.enumerated() {
-            let r = await probe(host: host, path: path, method: "GET")
+            let r = await probe(host: host, path: path, method: "POST")
             let sink = onEach
             DispatchQueue.main.async { sink?(r, i + 1, total) }
             if r.routeExists { hits.append(r) }
         }
-
-        // 如果 GET 全是 405，说明路由只吃 POST，补探一轮
-        if hits.isEmpty {
-            for (i, path) in subset.enumerated() {
-                let r = await probe(host: host, path: path, method: "POST")
-                let sink = onEach
-                DispatchQueue.main.async { sink?(r, i + 1, total) }
-                if r.routeExists { hits.append(r) }
-            }
-        }
-
-        total = subset.count
         // 2xx 排最前，其次 401/403，最后其他
         return hits.sorted { a, b in
             func rank(_ s: Int) -> Int {

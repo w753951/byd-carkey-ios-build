@@ -34,7 +34,12 @@ public struct BydCloudConfig: Equatable {
     /// 超级 App 服务端。
     public var baseUrl: String = "https://dilinksuperappserver-cn.byd.auto"
     /// 手表 App API（二维码授权走这一侧）。
-    public var watchBaseUrl: String = "https://dilinkwatchapp-cn.byd.auto"
+    /// 手表 API 主机。**必须带尾部斜杠**。
+    ///
+    /// Android 侧拼接方式（WatchApiClient.post）是纯字符串加法：
+    ///   "https://dilinkwatchapp-cn.byd.auto/" + "watch/watchApp/login/watchLogin/createQrCode"
+    /// 也就是 base 带尾斜杠、path 不带前导斜杠。少任一侧的斜杠就是两回事。
+    public var watchBaseUrl: String = "https://dilinkwatchapp-cn.byd.auto/"
 
     /// 渠道号。
     public var appChannel: Int = 99
@@ -47,6 +52,28 @@ public struct BydCloudConfig: Equatable {
     public var vehicleBrand: String = "dynasty"
     /// 软件类型。
     public var softType: Int = 0
+
+    // MARK: 手表端身份（bodyWatchInfo 用）
+    //
+    // 下面四个字段来自 Android `WatchApiClient.bodyWatchInfo()`，是出码请求的
+    // 必备身份信息。服务端按 watchImei 认设备，缺了直接 216「数据请求失败」。
+    //
+    // 值从已登录的 Android App 里导出（cloud_session），不是猜的。
+    // 没有真实值时留空 —— 空值会得到 224「网络繁忙」，一眼能看出是身份没配。
+
+    /// 手表端 IMEI / 设备标识。对应 cloud_session 里的 `watch_imei`。
+    public var watchImei: String = ""
+    /// 手表型号。Android 侧传固定机型串。
+    public var watchModel: String = "iPhone"
+    /// 手表品牌。
+    public var watchBrand: String = "Apple"
+    /// 手表名称。
+    public var watchName: String = "iPhone"
+
+    /// 手表 App 版本号。Android 硬编码 "470"，服务端可能据此放行特性。
+    public var watchAppVersion: String = "470"
+    /// 手表系统标识。Android 传 "ANDROID"；换平台时改这里。
+    public var watchOs: String = "ANDROID"
 
     /// 网络超时（秒）。
     public var timeout: TimeInterval = 15
@@ -126,7 +153,9 @@ public final class BydCloud {
     /// 加密 POST。
     ///
     /// - Parameters:
-    ///   - path: 相对路径，例如 `/api/qr/create`
+    ///   - path: 相对路径，**不带前导斜杠**，例如
+    ///     `watch/watchApp/login/watchLogin/createQrCode`
+    ///     （手表侧接口没有 `/api` 前缀，别照 REST 习惯加）
     ///   - payload: 明文 JSON 对象（会被 compact 化后加密）
     ///   - useWatchHost: true 走手表 API 主机，false 走超级 App 主机
     /// - Returns: 解密后的明文 JSON 字符串
@@ -137,8 +166,12 @@ public final class BydCloud {
     ) async throws -> String {
 
         let host = useWatchHost ? config.watchBaseUrl : config.baseUrl
-        guard let url = URL(string: host + path) else {
-            throw BydCloudError.network("非法地址 \(host + path)")
+        // 两侧斜杠容错：Android 是 base 带尾斜杠 + path 不带前导斜杠，
+        // 但早期 iOS 代码写的是 base 无斜杠 + path 带斜杠。
+        // 这里统一归一化，避免再因为一个斜杠去猜 404。
+        let full = Self.joinUrl(host, path)
+        guard let url = URL(string: full) else {
+            throw BydCloudError.network("非法地址 \(full)")
         }
 
         // 1) 明文 JSON → compact（去掉空格/换行，保证两端字节一致）
@@ -209,6 +242,20 @@ public final class BydCloud {
     }
 
     // MARK: JSON 工具
+
+    /// 拼接 host 与 path，两侧斜杠容错。
+    ///
+    /// 规则：host 去掉末尾所有 `/`，path 去掉开头所有 `/`，中间补一个 `/`。
+    /// 这样 "https://a/" + "b"、"https://a" + "/b"、"https://a/" + "/b"
+    /// 三种写法都得到 "https://a/b"。
+    public static func joinUrl(_ host: String, _ path: String) -> String {
+        var h = host
+        while h.hasSuffix("/") { h.removeLast() }
+        var p = path
+        while p.hasPrefix("/") { p.removeFirst() }
+        if p.isEmpty { return h }
+        return h + "/" + p
+    }
 
     /// 稳定 compact JSON：键按字典序输出。
     ///

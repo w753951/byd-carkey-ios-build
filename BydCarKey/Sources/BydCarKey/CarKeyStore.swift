@@ -50,6 +50,38 @@ public final class CarKeyStore {
     /// 老协议密码原文偏好键。
     public static let keyWatchPwd = "ble_watch_pwd"
 
+    // MARK: - 云会话键
+    //
+    // 这些键名沿用 Android App 的 `ble_watch_session` / `ble_*` 命名，
+    // 这样 CredentialImport 拆包后可以原样落库，出码请求也能原样取用。
+    //
+    // 为什么需要：`bodyWatchInfo()` 把 watchImei 当作设备身份发给服务端，
+    // 缺了它服务端直接回 code 216「数据请求失败（271）」。
+    // `bodyParams()` 又需要 identifier / identifierType / objective /
+    // vehicleBrand / appChannel 和 encryToken —— 这些都在云会话里。
+    //
+    // 注意 `bleSignToken` / `bleEncryToken` 已在 `BydKeyCodes.PrefKey` 里定义，
+    // 这里只补缺失的键，不重复定义。
+
+    /// 手表端 IMEI（云会话 `watch_imei`）。
+    public static let keyWatchImei = "ble_watch_imei"
+    /// 账号标识（云会话 `identifier`，14: 手机号 / 0: 其它）。
+    public static let keyIdentifier = "ble_identifier"
+    /// 标识类型（云会话 `identifier_type`）。
+    public static let keyIdentifierType = "ble_identifier_type"
+    /// 车辆目标标识，通常是 VIN（云会话 `objective`）。
+    public static let keyObjective = "ble_objective"
+    /// 渠道号（云会话 `app_channel`）。
+    public static let keyAppChannel = "ble_app_channel"
+
+    /// 云会话字段名 → 存储键。CredentialImport 用它做整体落库。
+    public static let cloudSessionKeys: [String] = [
+        keyWatchImei,
+        BydKeyCodes.PrefKey.bleSignToken,
+        BydKeyCodes.PrefKey.bleEncryToken,
+        keyIdentifier, keyIdentifierType, keyObjective, keyAppChannel,
+    ]
+
     private let defaults: UserDefaults
     private let prefix: String
 
@@ -89,6 +121,29 @@ public final class CarKeyStore {
 
     private func setValue(_ key: String, _ value: String) {
         defaults.set(value, forKey: prefix + key)
+    }
+
+    // MARK: - 云会话
+
+    /// 读一个云会话字段。
+    public func cloudValue(_ key: String) -> String { getValue(key) }
+
+    /// 写一个云会话字段。
+    public func setCloudValue(_ key: String, _ value: String) { setValue(key, value) }
+
+    /// 是否会话齐全（至少要有 watchImei，否则出码必被拒）。
+    public func hasCloudSession() -> Bool { !getValue(Self.keyWatchImei).isEmpty }
+
+    /// 把云会话注入到云端配置里。
+    ///
+    /// `BydQrAuth()` 默认配置里 `watchImei` 是空的，直接发出去服务端只会回
+    /// code 216。这里把库里存的真实身份补进去，出码请求才有意义。
+    public func applyCloudSession(to config: inout BydCloudConfig) {
+        let imei = getValue(Self.keyWatchImei)
+        if !imei.isEmpty { config.watchImei = imei }
+
+        let ch = getValue(Self.keyAppChannel)
+        if let n = Int(ch), n > 0 { config.appChannel = n }
     }
 
     // MARK: - DK 链

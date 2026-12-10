@@ -136,7 +136,10 @@ struct QrAuthSheet: View {
             Image(systemName: "qrcode")
                 .font(.system(size: 44))
                 .foregroundColor(.secondary)
-            Text(failure == nil ? stateText : "接口路径待确定")
+            // 以前这里写死「接口路径待确定」，但那句话只在路径确实是猜的时候成立。
+            // 现在路径已经从 smali 核实（watch/watchApp/login/watchLogin/createQrCode），
+            // 再挂这句话只会误导 —— 失败时该显示的是真正的失败原因。
+            Text(failure == nil ? stateText : "出码未完成")
                 .font(.caption).foregroundColor(.secondary)
         }
         .frame(width: 250, height: 250)
@@ -207,7 +210,17 @@ struct QrAuthSheet: View {
     private func bootstrap() {
         guard auth == nil else { return }
 
-        let a = BydQrAuth()
+        // 出码请求必须带真实设备身份，否则服务端一律回 code 216。
+        // `BydQrAuth()` 空配置的 watchImei 是空的 —— 这里从库里把云会话补上。
+        var cfg = BydCloudConfig()
+        let store = CarKeyStore()
+        store.applyCloudSession(to: &cfg)
+        if cfg.watchImei.isEmpty {
+            appendLog("⚠ 未导入云会话（缺 watchImei），出码大概率被拒（code 216）")
+            appendLog("  老协议车不需要出码，直接用「扫码导入」走蓝牙钥匙即可")
+        }
+
+        let a = BydQrAuth(cloud: BydCloud(config: cfg))
         a.onLog = { line in
             DispatchQueue.main.async { appendLog(line) }
         }
@@ -317,52 +330,47 @@ struct QrAuthSheet: View {
         return t
     }
 
+    /// 接口连通性自检。
+    ///
+    /// **不再是"探测"了。** 路径和主机都已从 smali 核实，这里只做一件事：
+    /// 打一发已知请求，确认网关活着、方法用对了。
+    ///
+    /// 旧逻辑会横扫 12 台候选主机 × 32 条候选路径，而且用 GET ——
+    /// 结果全是 503，界面上显示「32 条路径全存在」，纯假阳性。
+    /// 真相是：这台网关只认 POST，GET 一律 503：
+    ///   404 = 没这条路由
+    ///   503 = 方法不对（用 GET 了）
+    ///   200 + {"code":216} = 路由通了，参数不对 ← 这才是我们要看到的
     private func runProbe() {
         guard !probing else { return }
         probing = true
         probeDone = false
         probeHits = []
-        probeProgress = "0/0"
+        probeProgress = "0/1"
 
-        let cfg = BydCloudConfig()
+        var cfg = BydCloudConfig()
+        CarKeyStore().applyCloudSession(to: &cfg)
         let probe = BydQrProbe(config: cfg)
-        appendLog("开始探测接口路径，主机 \(cfg.watchBaseUrl)")
+        appendLog("接口自检：POST \(BydCloud.joinUrl(cfg.watchBaseUrl, BydQrEndpoints.create))")
 
         Task {
-            // ① 横向扫描候选主机。
-            // 实测 dilinkwatchapp-cn.byd.auto 根路径 404 且 server=elb，
-            // 它只是负载均衡器不是网关 —— 所以在它上面探路径毫无意义。
-            var seen = Set<String>()
-            let gateways = await probe.scanHosts { host, r in
-                DispatchQueue.main.async {
-                    probeProgress = "\(scannedHosts.count)/\(BydQrProbe.candidateHosts.count)"
-                    if r.path == "(汇总)" {
-                        let line = "\(Self.shortHost(host))  →  \(r.note)"
-                        if seen.insert(line).inserted { scannedHosts.append(line) }
-                    }
-                }
-            }
-            await MainActor.run {
-                appendLog("主机扫描完成：\(gateways.count) 台有路由")
-                for g in gateways { appendLog("  ★ " + g.host) }
-                foundGateway = gateways.first?.host
-            }
-
-            // ② 选定目标：优先用找到的网关；一台都没有就退回原主机再确认一次
-            let target = gateways.first?.host ?? cfg.watchBaseUrl
-            let (verdict, hostResults) = await probe.healthCheck(host: target)
+            let host = cfg.watchBaseUrl
+            let (verdict, hostResults) = await probe.healthCheck(host: host)
             await MainActor.run {
                 probeVerdict = verdict
                 hostLines = hostResults.map {
                     $0.line() + ($0.serverHeader.isEmpty ? "" : "  [\($0.serverHeader)]")
                 }
-                appendLog("目标主机 \(target)：\(verdict)")
+                appendLog("目标主机 \(host)：\(verdict)")
+                foundGateway = host
+                // 不再横扫域名，这里只记录唯一那台已确认的网关
+                scannedHosts = ["\(Self.shortHost(host))  →  已确认（唯一入口）"]
             }
 
-            // ③ 在目标主机上探路径
+            // 只验真正要用的那条路径。maxPaths=1 让它只探 createQrCode。
             let hits = await probe.probeAll(
-                host: target,
-                maxPaths: 40
+                host: host,
+                maxPaths: 1
             ) { r, done, total in
                 DispatchQueue.main.async {
                     probeProgress = "\(done)/\(total)"
@@ -376,10 +384,15 @@ struct QrAuthSheet: View {
                 probing = false
                 probeDone = true
                 if hits.isEmpty {
-                    appendLog("路径探测结束：全部 404")
+                    appendLog("路径不通：\(BydQrEndpoints.create)")
+                    appendLog("  若为 503，说明方法不对；若为 404，说明服务端改路径了")
                 } else {
-                    appendLog("路径探测结束：\(hits.count) 条存在")
+                    appendLog("路径通：\(BydQrEndpoints.create)")
                     for h in hits { appendLog("  " + h.line()) }
+                    if let c = hits.first?.businessCode {
+                        // 216 = 参数/签名不对，但路由和网关都是好的
+                        appendLog("  业务码 \(c) —— 路由正常，问题在请求体或签名")
+                    }
                 }
             }
         }

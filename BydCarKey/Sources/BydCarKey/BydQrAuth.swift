@@ -49,15 +49,40 @@ import BydCarKeyCrypto
 
 /// 二维码授权用到的接口路径。
 ///
-/// ⚠ 全部按命名约定推定，未抓包验证。
-/// 真机跑一次后按实际请求改这里即可，其余代码不用动。
+/// **已从 smali 核实**（`com.qinl.car.pub.cloud.WatchApiClient`）：
+///
+///   createQrCode() L1116         → "watch/watchApp/login/watchLogin/createQrCode"
+///   getQRCodeStatus(uuid) L1452  → "watch/watchApp/login/watchLogin/getQRCodeStatus"
+///   getServerCurrentTime() L1739 → "watch/watchApp/login/watchLogin/getServerCurrentTime"
+///   getToken() L1221             → "watch/watchApp/login/watchLogin/getToken"
+///   vehicleInfo() L2073          → "watch/watchApp/login/watchLogin/getVehicleInfo"
+///
+/// 三个易错点，全都踩过：
+///
+/// 1. **没有 `/api` 前缀**。路径直接挂在根上。之前写成 `/api/watch/qr/create`
+///    是纯靠命名约定瞎推的，实测 404。
+/// 2. **必须 POST**。探测阶段发 GET 会拿到 503 —— 那不是「接口不存在」，
+///    是网关对非 POST 的统一拒绝，会把人误导到「路径全错」的结论上。
+/// 3. base 是 `https://dilinkwatchapp-cn.byd.auto/`（带尾斜杠），
+///    与这里不带前导斜杠的 path 相接。
+///
+/// 实测（2026-12-10）：
+///   POST createQrCode  body={"request":"TEST"} → HTTP 200 {"code":224,"message":"网络繁忙，请稍后再试"}
+///   POST createQrCode  body={}                 → HTTP 200 {"code":216,"message":"数据请求失败（271）"}
+///   空 body 也能拿到一个 response 密文 —— 说明网关通、路径对，
+///   剩下唯二的门槛是请求体结构与加密是否匹配。
 public enum BydQrEndpoints {
-    /// 出码。
-    public static var create: String = "/api/watch/qr/create"
-    /// 轮询授权状态。
-    public static var poll: String = "/api/watch/qr/status"
+    /// 出码。请求体由 `bodyWatchInfo()` 生成（watchImei/Model/Brand/Name、
+    /// reqTimestamp、watchAppVersion="470"、watchOs="ANDROID"、sign）。
+    public static var create: String = "watch/watchApp/login/watchLogin/createQrCode"
+    /// 轮询授权状态。入参 `{"uuid": qrUuid}`。
+    public static var poll: String = "watch/watchApp/login/watchLogin/getQRCodeStatus"
     /// 用授权结果换真实凭证。
-    public static var exchange: String = "/api/watch/qr/exchange"
+    public static var exchange: String = "watch/watchApp/login/watchLogin/getToken"
+    /// 服务器当前时间，用于校正本机时钟偏差（签名带时间戳，偏太多会被拒）。
+    public static var serverTime: String = "watch/watchApp/login/watchLogin/getServerCurrentTime"
+    /// 车辆信息（换到 token 之后用）。
+    public static var vehicleInfo: String = "watch/watchApp/login/watchLogin/getVehicleInfo"
 }
 
 // MARK: - 状态
@@ -334,10 +359,45 @@ public final class BydQrAuth {
 
     // MARK: - 单步请求
 
+    /// 请求时间戳 = `System.currentTimeMillis() + timeBase`（毫秒，十进制字符串）。
+    ///
+    /// Android 的 `reqTs()` 就是这一行。`timeBase` 是校时偏移，
+    /// 由 `getServerCurrentTime` 返回的 `serverTime` 减去本机时钟得到，
+    /// 偏差超过 `timeSpan` 容差就归零（表示「本机时钟可信，不用修」）。
+    ///
+    /// 导出数据里的 `time_base = 1645` 就是 1645 毫秒 —— 不是秒。
+    /// 早期把它当秒处理会让时间戳差出半小时，签名必挂。
+    private static func reqTimestamp() -> String {
+        let ms = Int64(Date().timeIntervalSince1970 * 1000) + timeBaseMs
+        return String(ms)
+    }
+
+    /// 校时偏移（毫秒）。由 `BydQrAuth.advance` 在拿到 serverTime 后更新。
+    public static var timeBaseMs: Int64 = 0
+
     /// 请求出码。返回 (uuid, 二维码明文, 有效期秒)。
+    ///
+    /// 请求体对齐 Android `WatchApiClient.bodyWatchInfo()`：
+    ///
+    ///   watchImei / watchModel / watchBrand / watchName
+    ///   reqTimestamp            ← 服务端拿它防重放，偏太多会被拒
+    ///   watchAppVersion = "470" ← Android 硬编码值，别改成自己的版本号
+    ///   watchOs = "ANDROID"
+    ///   sign                    ← buildWatchSign(map, watchImei)，iOS 侧暂缺
+    ///
+    /// 注意 `sign`：Android 是 `WatchCipher.buildWatchSign`，走 native
+    /// `libwbsk_crypto_tool.so`，smali 里没有实现。缺它服务端会回
+    /// 216/224。这块要单独啃 —— 先保证路径、方法、外层次序都对，
+    /// 把错误从「503 网关拒绝」推进到「业务码」，才算走通到能定位问题的位置。
     private func createQr() async throws -> (String, String, Int) {
         let payload: [String: Any] = [
-            "deviceId": deviceId,
+            "watchImei": cloud.config.watchImei,
+            "watchModel": cloud.config.watchModel,
+            "watchBrand": cloud.config.watchBrand,
+            "watchName": cloud.config.watchName,
+            "reqTimestamp": Self.reqTimestamp(),
+            "watchAppVersion": cloud.config.watchAppVersion,
+            "watchOs": cloud.config.watchOs,
             "appChannel": cloud.config.appChannel,
             "softType": cloud.config.softType,
             "targetBrand": cloud.config.targetBrand,
@@ -361,8 +421,12 @@ public final class BydQrAuth {
     }
 
     /// 查询一次状态。返回 (是否已确认, 凭证)。
+    ///
+    /// 入参对齐 Android `qrCodeStatus(qrUuid)`：内层只有一个 `{"uuid": qrUuid}`，
+    /// 其余身份字段由 `bodyParams()` 自动补（watchImei / reqTimestamp / sign）。
+    /// 早期多塞的 `deviceId` 不在 Android 的字段表里，会被当成未知字段。
     private func pollOnce(uuid: String) async throws -> (Bool, QrAuthCredential?) {
-        let payload: [String: Any] = ["uuid": uuid, "deviceId": deviceId]
+        let payload: [String: Any] = ["uuid": uuid]
         let obj = try await cloud.postSecureJSON(path: BydQrEndpoints.poll,
                                                  payload: payload,
                                                  useWatchHost: true)
@@ -377,8 +441,11 @@ public final class BydQrAuth {
         return (true, try await exchange(uuid: uuid))
     }
 
+    /// 换真实凭证。Android 对应 `getToken()`，其 `bodyParams(..., true, ...)`
+    /// 会把 identifier / identifierType / objective / vehicleBrand / appChannel
+    /// 一并加密进内层 —— 这些正是 cloud_session 里那组字段。
     private func exchange(uuid: String) async throws -> QrAuthCredential {
-        let payload: [String: Any] = ["uuid": uuid, "deviceId": deviceId]
+        let payload: [String: Any] = ["uuid": uuid]
         let obj = try await cloud.postSecureJSON(path: BydQrEndpoints.exchange,
                                                  payload: payload,
                                                  useWatchHost: true)
