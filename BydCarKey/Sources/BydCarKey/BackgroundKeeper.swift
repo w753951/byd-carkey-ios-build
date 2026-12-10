@@ -240,7 +240,7 @@ public final class BackgroundKeeper: NSObject {
             object: nil, queue: .main
         ) { [weak self] _ in
             guard let self = self else { return }
-            self?.log("回到前台")
+            self.log("回到前台")
             self.endBackgroundTask()
             if self.state == .recovering { self.state = .scanningOnly }
         })

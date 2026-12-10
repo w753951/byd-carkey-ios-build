@@ -158,7 +158,7 @@ public enum CredentialImport {
         rep.steps.append("协议 → \(mode == .legacy ? "老协议(密码)" : "新协议(DK)")")
 
         // ---- 4. 结论 ----
-        rep.legacyReady = store.hasLegacy
+        rep.legacyReady = store.hasLegacy()
         rep.pwdSource = store.pwdSource()
         if rep.legacyReady {
             rep.steps.append("老协议凭证完整，可以启动自动化")
@@ -188,22 +188,40 @@ public enum CredentialImport {
 
     // MARK: 会话提取
 
-    /// 从同一份 JSON 里抽出云会话，供扫码页直接使用。
+    /// 从同一份 JSON 里抽出云会话字段，原样返回字典。
     ///
-    /// 这样用户只需粘一次 JSON：老协议凭证进 `CarKeyStore`，
-    /// 云会话进扫码页，两边都就绪。
-    public static func watchSession(from json: String) -> WatchSession? {
+    /// 这里**故意不绑定具体类型**。
+    /// 本基线（手机版）的云链路是 `BydCloud` + `BydQrAuth`：
+    /// 令牌由 `BydCloud.setToken(_:)` 注入，扫码流程自己管 `deviceId`。
+    /// 早先那版移植里有个 `WatchSession` 结构体来承载这些字段，
+    /// 但在当前代码里已经不存在了 —— 再引用它只会编译失败。
+    ///
+    /// 所以这里只做「把 JSON 里的 cloud_session 摘出来」这一件事，
+    /// 返回 `[String: Any]?`，调用方按需取字段。
+    public static func cloudSession(from json: String) -> [String: Any]? {
         guard let data = json.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
         if let cloud = root["cloud_session"] as? [String: Any] {
-            if let d = try? JSONSerialization.data(withJSONObject: cloud),
-               let s = String(data: d, encoding: .utf8) {
-                return WatchSession.fromAndroidJSON(s)
-            }
-            return nil
+            return cloud
         }
-        return WatchSession.fromAndroidJSON(json)
+        // 也兼容「整份 JSON 就是云会话」的扁平格式
+        if root["watch_imei"] != nil || root["sign_token"] != nil {
+            return root
+        }
+        return nil
+    }
+
+    /// 从云会话字典里取出常用的几个字段。
+    ///
+    /// 字段名与 Android `ble_watch_session` 一致，直接照抄。
+    public static func cloudFields(_ m: [String: Any]) -> [String: String] {
+        var out: [String: String] = [:]
+        for (k, v) in m {
+            if let s = v as? String { out[k] = s }
+            else if let n = v as? NSNumber { out[k] = n.stringValue }
+        }
+        return out
     }
 
     /// 生成一份带注释的最小模板，方便用户照格式填写。

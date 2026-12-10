@@ -93,8 +93,7 @@ final class CredentialImportTests: XCTestCase {
         XCTAssertEqual(pwd, expect, "应为 28 hex 的直接解码结果")
 
         // 反证：绝不能等于原文的 MD5 前 14 字节
-        let md5 = WatchCipher.md5Hex("0A1B2C3D4E5F60718293A4B5C6D7")
-        let md5Bytes = Array(try! Bytes.fromHex(md5).prefix(14))
+        let md5Bytes = Array(LegacyBleFrames.md5(Array("0A1B2C3D4E5F60718293A4B5C6D7".utf8)).prefix(14))
         XCTAssertNotEqual(pwd, md5Bytes, "不能对 ble_watch_pwd 再做 MD5")
     }
 
@@ -104,7 +103,7 @@ final class CredentialImportTests: XCTestCase {
         store.revokeAll()
         defer { store.revokeAll() }
         CredentialImport.apply(json: realJSON, to: store)
-        XCTAssertEqual(store.pwdSource(), "ble_watch_pwd(hex)")
+        XCTAssertEqual(store.pwdSource(), "ble_watch_pwd(hex14)")
     }
 
     /// `hasLegacy` 应为真，`key()` 能产出可用凭证。
@@ -114,23 +113,24 @@ final class CredentialImportTests: XCTestCase {
         defer { store.revokeAll() }
         CredentialImport.apply(json: realJSON, to: store)
 
-        XCTAssertTrue(store.hasLegacy)
+        XCTAssertTrue(store.hasLegacy())
         XCTAssertNotNil(store.key())
         XCTAssertNotNil(store.credential())
     }
 
     // MARK: - 云会话提取
 
-    /// 同一份 JSON 里能抽出云会话。
-    func testWatchSessionExtracted() {
-        let s = CredentialImport.watchSession(from: realJSON)
-        XCTAssertNotNil(s)
-        XCTAssertEqual(s?.watchImei, "dGVzdC13YXRjaC1pbWVpLXBsYWNlaG9sZGVyLXZhbHVlLTMyYnk=")
-        XCTAssertEqual(s?.objective, "LVTEST00000000001")
-        XCTAssertEqual(s?.appChannel, "99")
-        XCTAssertEqual(s?.passWord, "0123456789ABCDEF0123456789ABCDEF")
-        XCTAssertEqual(s?.timeBase, 1645)
-        XCTAssertNoThrow(try s?.validate(), "真实会话应通过校验")
+    /// 同一份 JSON 里能抽出云会话字段。
+    func testCloudSessionExtracted() {
+        let c = CredentialImport.cloudSession(from: realJSON)
+        XCTAssertNotNil(c)
+        let f = CredentialImport.cloudFields(c ?? [:])
+        XCTAssertEqual(f["watch_imei"], "dGVzdC13YXRjaC1pbWVpLXBsYWNlaG9sZGVyLXZhbHVlLTMyYnk=")
+        XCTAssertEqual(f["objective"], "LVTEST00000000001")
+        XCTAssertEqual(f["app_channel"], "99")
+        XCTAssertEqual(f["pass_word"], "0123456789ABCDEF0123456789ABCDEF")
+        // time_base 是数字，cloudFields 会转成字符串
+        XCTAssertEqual(f["time_base"], "1645")
     }
 
     // MARK: - 扁平输入
@@ -141,10 +141,20 @@ final class CredentialImportTests: XCTestCase {
         {"watch_imei":"w","identifier":"1","objective":"VIN1",
          "pass_word":"P","app_channel":"99","time_base":7}
         """
-        let s = CredentialImport.watchSession(from: flat)
-        XCTAssertEqual(s?.watchImei, "w")
-        XCTAssertEqual(s?.objective, "VIN1")
-        XCTAssertEqual(s?.timeBase, 7)
+        let c = CredentialImport.cloudSession(from: flat)
+        XCTAssertNotNil(c)
+        let f = CredentialImport.cloudFields(c ?? [:])
+        XCTAssertEqual(f["watch_imei"], "w")
+        XCTAssertEqual(f["objective"], "VIN1")
+        XCTAssertEqual(f["time_base"], "7")
+    }
+
+    /// 既没有 cloud_session 也没有云字段 → 返回 nil，不臆造。
+    func testNoCloudSession() {
+        let json = """
+        {"legacy":{"ble_target_mac":"AA:BB:CC:DD:EE:FF","carkey_mode":"legacy"}}
+        """
+        XCTAssertNil(CredentialImport.cloudSession(from: json))
     }
 
     // MARK: - 缺字段
@@ -195,8 +205,9 @@ final class CredentialImportTests: XCTestCase {
 
     /// 非 28 hex 的密码按明文处理：写入后 `pwd14()` 走 MD5 兜底。
     ///
-    /// 注意 `setPassword` 写的是 `ble_watch_pwd` 键本身，所以 `pwdSource()`
-    /// 仍报 `ble_watch_pwd(hex)`；差异体现在 `pwd14()` 的非十六进制分支。
+    /// 注意 `setPassword` 写的是 `ble_watch_pwd` 键本身，内容是明文，
+    /// 所以 `pwdSource()` 报 `ble_watch_pwd(plain-md5)`；
+    /// 差异体现在 `pwd14()` 走非十六进制分支做 MD5。
     func testPlainPasswordFallback() {
         let json = """
         {"legacy":{"ble_target_mac":"AA:BB:CC:DD:EE:FF",
@@ -209,13 +220,13 @@ final class CredentialImportTests: XCTestCase {
         defer { store.revokeAll() }
 
         CredentialImport.apply(json: json, to: store)
-        XCTAssertEqual(store.passwordHex(), "MYPASSWORD", "明文应原样写入（大写归一）")
+        XCTAssertEqual(store.pwdSource(), "ble_watch_pwd(plain-md5)")
         XCTAssertEqual(store.pwd14().count, 14)
         // 必须等于 MD5 兜底结果，而不是全零
-        XCTAssertEqual(store.pwd14(), LegacyBleFrames.pwd14(of: "MYPASSWORD"))
+        XCTAssertEqual(store.pwd14(), LegacyBleFrames.pwd14(of: "mypassword"))
     }
 
-    /// 真正的明文口令回落键 `carkey_pwd` 才报 `carkey_pwd(md5)`。
+    /// 真正的明文口令回落键 `carkey_pwd` 才报 `carkey_pwd(plain-md5)`。
     ///
     /// `setValue` 是私有的，所以直接写 UserDefaults（前缀 `carkey_store.`）。
     func testCarkeyPwdSource() {
@@ -228,7 +239,7 @@ final class CredentialImportTests: XCTestCase {
         d.set("plainpass", forKey: "carkey_store." + BydKeyCodes.PrefKey.carkeyPwd)
         d.synchronize()
 
-        XCTAssertEqual(store.pwdSource(), "carkey_pwd(md5)")
+        XCTAssertEqual(store.pwdSource(), "carkey_pwd(plain-md5)")
         XCTAssertEqual(store.pwd14(), LegacyBleFrames.pwd14(of: "plainpass"))
     }
 

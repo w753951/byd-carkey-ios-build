@@ -246,6 +246,16 @@ public final class CarKeyStore {
         !pwd14().isEmpty
     }
 
+    /// 老协议凭证是否齐备。
+    ///
+    /// 注意：`hasLegacy` 原本只存在于 `StoredKey` 上（实例属性），
+    /// 而 `CredentialImport` 需要在 store 层直接判断「导入后到底成不成」，
+    /// 拿 `key()` 判断又会把 DK 模式一并算进去。
+    /// 所以这里补一个 store 层语义等价的方法：11 位标识 + 非空载荷。
+    public func hasLegacy() -> Bool {
+        uid11().count >= 11 && !pwd14().isEmpty
+    }
+
     /// 密码来源，用于诊断「到底读到了哪个键」。
     /// 对照 Android 侧 `pwdSource()`，排查时一眼看出读串了没有。
     public func pwdSource() -> String {
