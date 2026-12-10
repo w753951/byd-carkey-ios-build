@@ -159,6 +159,14 @@ public enum SelfTest {
             }
         }
 
+        // 7) 白盒通道：WatchChan 全链（VM + 置换表 + CBC 链接 + base64）
+        do {
+            let vets = WatchChan.selfTest()
+            for v in vets {
+                checks.append(("[WatchChan] " + v.name, v.ok, v.detail))
+            }
+        }
+
         let passed = checks.allSatisfy { $0.1 }
         return Result(passed: passed, checks: checks)
     }

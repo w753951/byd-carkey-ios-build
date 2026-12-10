@@ -72,6 +72,21 @@ public struct BydCloudConfig: Equatable {
     /// 软件类型。
     public var softType: Int = 0
 
+    // MARK: 云控通道专用（`/control/rc/*`）
+    //
+    // 这几个字段只被超级 App 服务端（dilinksuperappserver）的控车接口读取，
+    // 手表出码通道不用。值来自 Android `BydConfig` 的默认值，
+    // 改动会直接改变签名结果，所以别随手调。
+
+    /// tbox 版本。Android 在 `CONTROL_EXTRA` 里硬编码 "3"。
+    public var tboxVersion: String = "3"
+    /// 标识类型。`getEffectiveApiIdentifier()` 配合使用，Android 传 0。
+    public var identifierType: Int = 0
+    /// 运营商名。签名内层字段之一，空串会让服务端判签名错。
+    public var networkOperator: String = "CHINA MOBILE"
+    /// `outModelTypes`：外层字段。Android 实际发 null，这里用 NSNull 占位。
+    public var outModelTypes: Any = NSNull()
+
     // MARK: 手表端身份（bodyWatchInfo 用）
     //
     // 下面四个字段来自 Android `WatchApiClient.bodyWatchInfo()`，是出码请求的
@@ -220,10 +235,17 @@ public final class BydCloud {
         // 1) 明文 JSON → compact（去掉空格/换行，保证两端字节一致）
         let plain = try Self.compactJSON(payload)
 
-        // 2) Wbsk 加密
+        // 2) WatchChan 加密（前缀 "F"）
+        //    服务端只认这条通道：wrapDevice → in0 → 白盒 CBC → out0 → base64。
+        //
+        //    ★ wrapDevice 不能省：smali `WatchChan.b` 第一步就是它，
+        //    会在明文尾部追加设备画像 6 字段 + serviceTime + mod + checkcode，
+        //    服务端解出来先校验 checkcode，缺了直接回 216。
+        //    device / serviceTime 都传 nil（Android 侧两个都是 null）。
         let cipher: String
         do {
-            cipher = try Wbsk.encode(plain)
+            cipher = try WatchChan.encrypt(plain, prefix: "F",
+                                           device: nil, serviceTime: nil)
         } catch {
             throw BydCloudError.crypto("\(error)")
         }
@@ -285,10 +307,10 @@ public final class BydCloud {
             throw BydCloudError.badResponse(String(text.prefix(200)))
         }
 
-        // 6) Wbsk 解密
+        // 6) WatchChan 解密（按首字符选密钥，S → 1 号，其余 → 0 号）
         let clear: String
         do {
-            clear = try Wbsk.decode(inner)
+            clear = try WatchChan.decrypt(inner)
         } catch {
             throw BydCloudError.crypto("\(error)")
         }

@@ -450,6 +450,87 @@ public final class CarKeySession {
         }
     }
 
+    // MARK: - 云端控车
+
+    /// 云端控车是否可用（会话齐全）。
+    public var cloudReady: Bool { store.watchSession() != nil }
+
+    /// 云端通道的一次性客户端。每次现建，避免复用陈旧 token。
+    private func makeCloudClient() -> BydWatchCloudControl? {
+        guard let s = store.watchSession() else { return nil }
+        return BydWatchCloudControl(session: s)
+    }
+
+    /// 走厂家云端下发一条控车指令。
+    ///
+    /// 这是 Android 点「寻车 / 启动 / 熄火锁车」时真正走的路径：
+    /// `WatchCloud.command` → `watch/control/rc/remoteControl`。
+    ///
+    /// 与蓝牙路径的分工：蓝牙优先模式先试本地 BLE，失败或未连接时回落云端；
+    /// 仅云端模式直接走这里。
+    public func performCloud(_ command: BydWatchCommandType,
+                             params: String? = nil,
+                             completion: ((Result<[String: Any], Error>) -> Void)? = nil) {
+        guard let client = makeCloudClient() else {
+            let e = BydWatchCtrlError.noSession(
+                "缺 watchImei / encryToken / VIN，无法走云端")
+            Diag.log("[云端] \(e)")
+            completion?(.failure(e))
+            return
+        }
+        let pwd = store.commandPwd()
+        Diag.log("[云端] 下发 \(command.rawValue)"
+                 + (pwd.isEmpty ? "（无 PIN）" : "（带 PIN）"))
+
+        // 不捕获 self：把要用的东西先取成局部常量，避免 Swift 并发检查
+        // 因为 CarKeySession 非 Sendable 而报警告。
+        Task {
+            let result: Result<[String: Any], Error>
+            do {
+                let r = try await client.command(command,
+                                                 commandPwd: pwd,
+                                                 params: params,
+                                                 poll: true)
+                result = .success(r)
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let r):
+                    Diag.log("[云端] \(command.rawValue) 已受理 "
+                             + BydWatchCloudControl.briefResult(r))
+                case .failure(let e):
+                    Diag.log("[云端] \(command.rawValue) 失败：\(e)")
+                }
+                completion?(result)
+            }
+        }
+    }
+
+    /// 手动执行一个动作：蓝牙优先时先试本地，失败再回落云端。
+    public func performAction(_ action: BydKeyCodes.Action,
+                              preferBLE: Bool,
+                              completion: ((String) -> Void)? = nil) {
+        guard let cmd = BydWatchCommandType.from(action) else {
+            perform(action)
+            completion?("本地")
+            return
+        }
+        if preferBLE && engine.state.isLive {
+            perform(action)
+            completion?("蓝牙")
+            return
+        }
+        Diag.log("[动作] \(action.title) 走厂家云端")
+        performCloud(cmd) { r in
+            switch r {
+            case .success: completion?("云端")
+            case .failure: completion?("云端失败")
+            }
+        }
+    }
+
     /// 立即复用最近一帧复判（例如界面切回前台）。
     public func rejudge(reason: String) {
         judge.rejudgeLast(reason: reason, now: now())

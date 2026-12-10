@@ -73,6 +73,23 @@ public final class CarKeyStore {
     public static let keyObjective = "ble_objective"
     /// 渠道号（云会话 `app_channel`）。
     public static let keyAppChannel = "ble_app_channel"
+    /// 车型串（云会话 `auto_type`），例如「秦L DM-i」。
+    ///
+    /// 为什么必须存：手表控车通道的内层字段里有 `autoType`，而超级 App
+    /// 那条路径**没有**这个字段 —— 它是 watch 通道独有的。缺了它云端会
+    /// 认不出车型，控车直接失败。
+    public static let keyAutoType = "ble_auto_type"
+    /// tbox 版本（云会话 `tbox_version`），通常 "3"。
+    public static let keyTboxVersion = "ble_tbox_version"
+    /// 客户端内部版本号（云会话 `app_version`），通常 "580"。
+    public static let keyAppVersion = "ble_app_version"
+    /// 品牌号（云会话 `vehicle_brand`）。
+    public static let keyVehicleBrand = "ble_vehicle_brand"
+    /// 控车 PIN 的 MD5（云会话 `pass_word`），32 位大写十六进制。
+    ///
+    /// 注意：这不是蓝牙那边的 `ble_watch_pwd`（那是 14 字节老协议载荷）。
+    /// 这个只用于云端 `commandPwd` 字段。
+    public static let keyPassWord = "ble_pass_word"
 
     /// 云会话字段名 → 存储键。CredentialImport 用它做整体落库。
     public static let cloudSessionKeys: [String] = [
@@ -80,6 +97,8 @@ public final class CarKeyStore {
         BydKeyCodes.PrefKey.bleSignToken,
         BydKeyCodes.PrefKey.bleEncryToken,
         keyIdentifier, keyIdentifierType, keyObjective, keyAppChannel,
+        keyAutoType, keyTboxVersion, keyAppVersion, keyVehicleBrand,
+        keyPassWord,
     ]
 
     private let defaults: UserDefaults
@@ -145,6 +164,71 @@ public final class CarKeyStore {
         let ch = getValue(Self.keyAppChannel)
         if let n = Int(ch), n > 0 { config.appChannel = n }
     }
+
+    /// 把云会话整包落库。
+    ///
+    /// `fields` 的键名与 Android `ble_watch_session` 一致（`watch_imei`、
+    /// `encry_token`、`auto_type` …）。返回实际写入的字段数，方便界面提示。
+    @discardableResult
+    public func applyCloudFields(_ fields: [String: String]) -> Int {
+        // 云会话字段名 → 本类存储键
+        let map: [String: String] = [
+            "watch_imei": Self.keyWatchImei,
+            "sign_token": BydKeyCodes.PrefKey.bleSignToken,
+            "encry_token": BydKeyCodes.PrefKey.bleEncryToken,
+            "identifier": Self.keyIdentifier,
+            "identifier_type": Self.keyIdentifierType,
+            "objective": Self.keyObjective,
+            "app_channel": Self.keyAppChannel,
+            "auto_type": Self.keyAutoType,
+            "tbox_version": Self.keyTboxVersion,
+            "app_version": Self.keyAppVersion,
+            "vehicle_brand": Self.keyVehicleBrand,
+            "pass_word": Self.keyPassWord,
+        ]
+        var n = 0
+        for (src, dst) in map {
+            guard let v = fields[src], !v.isEmpty else { continue }
+            setValue(dst, v)
+            n += 1
+        }
+        return n
+    }
+
+    /// 组装手表控车会话。
+    ///
+    /// 缺 `watchImei` / `encryToken` / `vin` 时返回 nil —— 那三项任一为空，
+    /// 云端必定回 216 或解不开，发出去也没意义。
+    public func watchSession() -> BydWatchSession? {
+        let vin = self.vin()
+        let s = BydWatchSession(
+            watchImei: getValue(Self.keyWatchImei),
+            encryToken: getValue(BydKeyCodes.PrefKey.bleEncryToken),
+            signToken: getValue(BydKeyCodes.PrefKey.bleSignToken),
+            vin: vin,
+            autoType: getValue(Self.keyAutoType),
+            tboxVersion: getValue(Self.keyTboxVersion).isEmpty
+                ? "3" : getValue(Self.keyTboxVersion),
+            version: getValue(Self.keyAppVersion).isEmpty
+                ? "580" : getValue(Self.keyAppVersion),
+            identifierType: getValue(Self.keyIdentifierType).isEmpty
+                ? "0" : getValue(Self.keyIdentifierType),
+            objective: getValue(Self.keyObjective).isEmpty
+                ? vin : getValue(Self.keyObjective),
+            identifier: getValue(Self.keyIdentifier),
+            appChannel: getValue(Self.keyAppChannel).isEmpty
+                ? "99" : getValue(Self.keyAppChannel),
+            vehicleBrand: getValue(Self.keyVehicleBrand).isEmpty
+                ? "1" : getValue(Self.keyVehicleBrand)
+        )
+        return s.usable ? s : nil
+    }
+
+    /// 控车 PIN（已 md5）。
+    public func commandPwd() -> String { getValue(Self.keyPassWord) }
+
+    /// 车型串，界面展示与云端 `autoType` 共用。
+    public func autoType() -> String { getValue(Self.keyAutoType) }
 
     // MARK: - DK 链
 

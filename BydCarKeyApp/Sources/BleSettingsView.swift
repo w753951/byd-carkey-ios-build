@@ -305,7 +305,7 @@ struct BleSettingsView: View {
                     save()
                 } label: {
                     Text("保存")
-                        .bold()
+                        .font(.body.bold())
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor))

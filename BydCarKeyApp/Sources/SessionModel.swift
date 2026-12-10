@@ -166,7 +166,47 @@ final class SessionModel: ObservableObject {
     @Published private(set) var lastStartError: String?
 
     func perform(_ action: BydKeyCodes.Action) {
-        session.perform(action)
+        // 蓝牙优先且蓝牙在线 → 走本地；否则回落厂家云端。
+        // Android 点「寻车/启动/熄火锁车」时其实走的是云端（WatchCloud），
+        // 本地 BLE 只是「已连接时更快」的快路径。
+        let preferBLE = config.keyMode == BleTuneConfig.modeBle
+        if preferBLE && session.engine.state.isLive {
+            session.perform(action)
+            appendLog("[动作] \(action.title) → 蓝牙")
+            return
+        }
+        guard let cmd = BydWatchCommandType.from(action) else {
+            session.perform(action)
+            appendLog("[动作] \(action.title) → 蓝牙（无云端映射）")
+            return
+        }
+        guard session.cloudReady else {
+            appendLog("⚠ 云端不可用（缺 watchImei/encryToken/VIN），只能走蓝牙")
+            session.perform(action)
+            return
+        }
+        appendLog("[动作] \(action.title) → 厂家云端 \(cmd.rawValue)")
+        session.performCloud(cmd) { [weak self] r in
+            DispatchQueue.main.async {
+                switch r {
+                case .success(let d):
+                    self?.appendLog("✓ \(action.title) 云端已受理 \(BydWatchCloudControl.briefResult(d))")
+                case .failure(let e):
+                    self?.appendLog("✗ \(action.title) 云端失败：\(e)")
+                }
+            }
+        }
+    }
+
+    /// 云端控车是否可用（界面用来显示提示）。
+    var cloudReady: Bool { session.cloudReady }
+
+    /// 供界面展示的云端状态刷新计数。
+    @Published private(set) var cloudTick: Int = 0
+
+    /// 凭证/云会话变更后调用，让界面重算云端徽标。
+    func refreshCloudState() {
+        cloudTick &+= 1
     }
 
     func rejudge() {

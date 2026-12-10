@@ -165,7 +165,34 @@ public enum CredentialImport {
         rep.mode = mode
         rep.steps.append("协议 → \(mode == .legacy ? "老协议(密码)" : "新协议(DK)")")
 
-        // ---- 4. 结论 ----
+        // ---- 4. 云会话（手表控车通道必需）----
+        //
+        // 这一段是整个云端控车的命门：缺了任何一项，云端要么回 216，
+        // 要么解不开请求体。之前 IPA 里「没有云端功能」的根因有两处，
+        // 这是其中之一（另一处是控车入口根本没接上）。
+        //
+        // 字段名对齐 Android 的 `ble_watch_session`。
+        let cloudFields = cloudFields(cloudDict)
+        let wrote = store.applyCloudFields(cloudFields)
+        if wrote > 0 {
+            rep.steps.append("云会话 → 写入 \(wrote) 个字段")
+        }
+        if store.watchSession() == nil {
+            let miss: [String] = [
+                store.cloudValue(CarKeyStore.keyWatchImei).isEmpty ? "watchImei" : nil,
+                store.cloudValue(BydKeyCodes.PrefKey.bleEncryToken).isEmpty ? "encryToken" : nil,
+                store.vin().isEmpty ? "VIN" : nil,
+            ].compactMap { $0 }
+            rep.steps.append("云会话不完整，缺 \(miss.joined(separator: "/"))（云端控车不可用）")
+        } else {
+            rep.steps.append("云会话完整，云端控车可用")
+        }
+        if store.cloudValue(CarKeyStore.keyAutoType).isEmpty {
+            // autoType 是手表通道独有的字段，缺了云端认不出车型。
+            rep.steps.append("⚠ 缺 auto_type（车型串），云端控车可能被拒")
+        }
+
+        // ---- 5. 结论 ----
         rep.legacyReady = store.hasLegacy()
         rep.pwdSource = store.pwdSource()
         if rep.legacyReady {

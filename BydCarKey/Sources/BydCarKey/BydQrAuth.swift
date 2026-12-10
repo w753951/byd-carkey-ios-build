@@ -22,7 +22,7 @@
 //  === 状态机 ===
 //  ```
 //  idle
-//   └ start() → preparing        准备加密通道（做一次 Wbsk 自检）
+//   └ start() → preparing        准备加密通道（做一次 WatchChan 自检）
 //        └ → creating            请求出码（createQr）
 //             └ → waiting       uuid 已拿到，开始轮询
 //                  ├ 轮询返回"已确认" → exchanging → success(凭证已落库)
@@ -36,7 +36,7 @@
 //    · 路径集中在 `BydQrEndpoints` 里，真机抓包后只改那一处；
 //    · 错误会明确区分「网络不通」「路径 404」「业务码拒绝」，
 //      便于定位到底是路径猜错还是流程不对；
-//    · 加密通道自检是本地往返，不依赖网络，能先证明 Wbsk 可用。
+//    · 加密通道自检是本地往返，不依赖网络，能先证明 WatchChan 可用。
 //
 
 import Foundation
@@ -510,55 +510,17 @@ public final class BydQrAuth {
 
     // MARK: - 加密通道自检
 
-    /// Wbsk 加解密自检。
+    /// WatchChan 加解密自检。
     ///
-    /// 注意：白盒 AES 的 `dec(enc(x)) == x` **不成立**（外部编码不满足交换律），
-    /// 所以这里不能往返。改为验证两件确定的事：
-    ///   1) 三组固定明文加密结果与已知向量一致（跨语言字节一致）；
-    ///   2) 加密输出是合法 base64 且可被解码。
-    /// 这能证明密钥表加载正确、轮数正确、编码器对称性没错。
+    /// 这条通道是可往返的（`c(b(x)) == x` 在 Python 与 Swift 两边都成立），
+    /// 所以直接打权威 fixture：真机 logcat 抓到的
+    /// `b("hello") == "FsFbBBn9/qw4cYEF9S1Jk6w=="`。
+    /// 只要这一条对得上，密钥表、6 张置换表、白盒 VM、CBC 链接全部正确。
     public static func selfCheck() -> String? {
-        // 已知向量（交接报告 4.3，Swift 与 Python 两边互相印证过）
-        // 只用来验证「加密侧」——这是确定能字节一致的部分。
-        let vectors: [(String, String)] = [
-            ("{}", "ebsdb66N2JAMJtVyErhE7boz7nKDEdTcjJaX3cwz4ks="),
-            ("{\"a\":1}", "Pm3/BppbDGZEeNrd2P3pJn22yE9xYUrJWxuU2U4ZA5M="),
-        ]
-
-        for (plain, expected) in vectors {
-            let got: String
-            do {
-                got = try Wbsk.encode(plain)
-            } catch {
-                return "Wbsk.encode 抛错：\(error)"
-            }
-            guard got == expected else {
-                return "向量不匹配（明文 \(plain.prefix(12))）：实得 \(got.prefix(12))…"
-            }
-            guard Data(base64Encoded: got) != nil else {
-                return "加密输出不是合法 base64"
-            }
+        let vets = WatchChan.selfTest()
+        if let bad = vets.first(where: { !$0.ok }) {
+            return "WatchChan 自检失败：\(bad.name) — \(bad.detail)"
         }
-
-        // 解密侧：**不要**拿 encode 的产物去喂 decode。
-        // encode 产出的是「请求密文」（外层直接是密文块），
-        // decode 期望的是「响应密文」（外层明文尾部 16 字节是内层 IV，
-        // 内层明文本身又是一段 base64 字符串）——两者装配格式不同，
-        // 互解必然抛 "响应内层不是合法 base64"。
-        //
-        // 所以这里只验「解密函数存在且能进入其前置校验」：
-        // 用一个合法 base64 触发，期望它因为结构不对而抛 BydCryptoError，
-        // 而不是崩溃、不是死循环。这一步证明解密侧的表与密钥都已装载。
-        do {
-            _ = try Wbsk.decode("AAAAAAAAAAAAAAAAAAAAAA==")
-            // 万一没抛，也说明能正常返回，不算失败
-        } catch let e as BydCryptoError {
-            // 预期的结构错误，属于正常路径
-            _ = e
-        } catch {
-            return "Wbsk.decode 抛出非预期错误：\(error)"
-        }
-
         return nil
     }
 

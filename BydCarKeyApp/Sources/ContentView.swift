@@ -138,7 +138,7 @@ private struct CredentialSection: View {
             } label: {
                 HStack {
                     Spacer()
-                    Text("扫码导入").bold()
+                    Text("扫码导入").font(.body.bold())
                     Spacer()
                 }
             }

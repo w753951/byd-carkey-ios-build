@@ -140,12 +140,40 @@ struct VehicleTabView: View {
                     statCell("电源", model.powerStateText)
                     statCell("主驾门", model.doorStateText)
                 }
+                Divider()
+                cloudBadge
             }
         }
         .frame(maxWidth: .infinity)
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 16)
             .fill(Color(.secondarySystemGroupedBackground)))
+    }
+
+    /// 云端控车状态。
+    ///
+    /// Android 的「寻车 / 启动 / 熄火锁车」走的就是厂家云端（WatchCloud），
+    /// 不是蓝牙。所以这一行必须显性告诉用户云端到底通不通 ——
+    /// 不通的时候按钮点了只会静默失败，光看车况是看不出来的。
+    private var cloudBadge: some View {
+        HStack(spacing: 8) {
+            Image(systemName: model.cloudReady
+                  ? "cloud.fill" : "cloud.slash")
+                .font(.caption)
+                .foregroundColor(model.cloudReady ? .green : .orange)
+            Text(model.cloudReady ? "厂家云端已就绪" : "厂家云端未接通")
+                .font(.caption)
+                .foregroundColor(model.cloudReady ? .secondary : .orange)
+            Spacer()
+            if !model.cloudReady {
+                Text("缺云会话")
+                    .font(.caption2)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(Capsule().fill(Color.orange.opacity(0.15)))
+                    .foregroundColor(.orange)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func statCell(_ title: String, _ value: String) -> some View {
