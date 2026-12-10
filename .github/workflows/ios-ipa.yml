@@ -277,6 +277,24 @@ jobs:
             $PB -c "Add :UIDeviceFamily array" "$OUT_APP/Info.plist" 2>/dev/null || true
             $PB -c "Add :UIDeviceFamily:0 integer 1" "$OUT_APP/Info.plist" 2>/dev/null || true
             plutil -lint "$OUT_APP/Info.plist" >> "$BUILD_LOG" 2>&1 || true
+
+            # C5: 白盒 VM 的静态数据必须进 .app 根目录。
+            #
+            # C 路是不带 SWIFT_PACKAGE 的裸 swiftc，SwiftPM 不会生成
+            # resource_bundle_accessor，代码里回退到 Bundle.main，
+            # 而 Bundle.main 只在 .app 根目录找。这里不拷，产出的就是一个
+            # 「装得上、一控车就缺 wb_prog.bin」的废包。
+            RES="../BydCarKey/Sources/BydCarKeyCrypto/Resources"
+            if [ -d "$RES" ]; then
+              cp "$RES"/wb_*.bin "$OUT_APP"/ 2>/dev/null || true
+              cp "$RES"/wb_ops.txt "$OUT_APP"/ 2>/dev/null || true
+              echo "[OK] 白盒资源已拷入 .app："
+              ls -l "$OUT_APP"/wb_* 2>/dev/null || echo "  (无)"
+            else
+              echo "C5 失败：找不到 $RES"
+              return 1
+            fi
+
             echo "[OK] C 路产出可执行文件 + Info.plist"
             return 0
           }

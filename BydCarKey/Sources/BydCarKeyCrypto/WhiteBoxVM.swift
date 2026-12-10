@@ -94,16 +94,51 @@ public final class WhiteBoxVM {
         }
     }
 
-    public static func load(bundle: Bundle? = nil) throws -> WhiteBoxVM {
-        let bd = bundle ?? Bundle.module
-        func read(_ name: String) throws -> Data {
-            let parts = name.split(separator: ".")
-            let base = String(parts.dropLast().joined(separator: "."))
-            let ext = parts.last.map(String.init)
-            guard let url = bd.url(forResource: base, withExtension: ext) else {
-                throw LoadError.missingResource(name)
+    /// 资源所在目录的候选列表（按优先级）。
+    ///
+    /// 不能用 `Bundle.module`：它只在 SwiftPM 自己生成的
+    /// `resource_bundle_accessor.swift` 存在时才编得过，而本项目同时会被
+    /// XcodeGen 生成的 Xcode 工程和裸 `swiftc` 编译，那两种场景下
+    /// `Bundle.module` 要么不存在，要么指向不存在的子 bundle。
+    /// 所以这里改成运行时探测真实文件系统：
+    ///   1) 显式传入的 bundle
+    ///   2) .app 根目录（裸 swiftc / 手工打包）
+    ///   3) .app 内的各 *.bundle 子目录（XcodeGen / SwiftPM 资源包）
+    static func resourceDirectories(explicit: Bundle?) -> [URL] {
+        var out: [URL] = []
+        func push(_ u: URL?) {
+            guard let u = u else { return }
+            if !out.contains(u) { out.append(u) }
+        }
+        push(explicit?.bundleURL)
+        let main = Bundle.main
+        push(main.bundleURL)
+        push(main.resourceURL)
+        push(main.privateFrameworksURL)
+        // 扫 .app 里的 *.bundle（SwiftPM 的 BydCarKey_BydCarKeyCrypto.bundle 就在这）
+        let root = main.bundleURL
+        if let kids = try? FileManager.default.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for k in kids where k.pathExtension == "bundle" {
+                push(k)
+                push(k.appendingPathComponent("Contents/Resources"))
             }
-            return try Data(contentsOf: url)
+        }
+        return out
+    }
+
+    public static func load(bundle: Bundle? = nil) throws -> WhiteBoxVM {
+        let dirs = resourceDirectories(explicit: bundle)
+
+        func read(_ name: String) throws -> Data {
+            for d in dirs {
+                let u = d.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: u.path),
+                   let data = try? Data(contentsOf: u) {
+                    return data
+                }
+            }
+            throw LoadError.missingResource(name)
         }
         return try WhiteBoxVM(prog: try read("wb_prog.bin"),
                               index: try read("wb_index.bin"),
@@ -1085,12 +1120,12 @@ public final class WhiteBoxVM {
                     if pc >= vm.count { return Int(truncatingIfNeeded: s(0, 32)) }
                 case OP_MADD:
                     let bits = e != 0 ? 64 : 32
-                    st(a, g(b, bits) &* g(c, bits) &+ g(d, bits), bits)
+                    st(a, g(b, bits) &* g(c, bits) &+ g(Int(d), bits), bits)
                     pc = nextPC
                     if pc >= vm.count { return Int(truncatingIfNeeded: s(0, 32)) }
                 case OP_MSUB:
                     let bits = e != 0 ? 64 : 32
-                    st(a, g(d, bits) &- g(b, bits) &* g(c, bits), bits)
+                    st(a, g(Int(d), bits) &- g(b, bits) &* g(c, bits), bits)
                     pc = nextPC
                     if pc >= vm.count { return Int(truncatingIfNeeded: s(0, 32)) }
                 case OP_SDIV:

@@ -198,6 +198,108 @@ final class SessionModel: ObservableObject {
         }
     }
 
+    // MARK: - 熄火锁车（链式）
+
+    /// 「熄火锁车」一键链：熄火 → 锁车 → 关车窗。
+    ///
+    /// Android 侧这个按钮不是单发一条指令，而是按顺序下发三条并在中间留出
+    /// 车机执行余量。iOS 侧同样必须串行 —— 三条指令并发到云端，服务端会
+    /// 按 requestSerial 排序但不保证执行顺序，锁车可能抢在熄火前面，
+    /// 结果就是「锁了车但发动机还开着」。
+    ///
+    /// 日志首行固定为 `熄火锁车：熄火 → 锁车 → 关车窗，已开始`，
+    /// 这是需求里点名的文案，斜杠对齐别改。
+    func performStallLockChain() {
+        // 用 action 名而不是手写 commandType：
+        // smali `WatchCloud.CMD_TYPE` 里 `off` 和 `ac_off` 都指向 CLOSEAIR
+        // （`off` 分支直接复用 v4 寄存器），这里必须走 `off` 这条语义。
+        let steps: [(String, String)] = [
+            ("熄火", "off"),
+            ("锁车", "lock"),
+            ("关车窗", "windows"),
+        ]
+        appendLog("熄火锁车：熄火 → 锁车 → 关车窗，已开始")
+        chainRunning = true
+
+        // 蓝牙在线且偏好蓝牙：三步都走本地。本地帧是定长写特征值，
+        // 天然串行，但仍然要留间隔，否则车机会丢帧。
+        let preferBLE = config.keyMode == BleTuneConfig.modeBle
+        if preferBLE && session.engine.state.isLive {
+            appendLog("[链] 走蓝牙串行下发")
+            runChainBLE(steps: steps, index: 0)
+            return
+        }
+
+        guard session.cloudReady else {
+            appendLog("⚠ 云端不可用（缺 watchImei/encryToken/VIN），改走蓝牙")
+            runChainBLE(steps: steps, index: 0)
+            return
+        }
+        appendLog("[链] 走厂家云端串行下发")
+        runChainCloud(steps: steps, index: 0)
+    }
+
+    /// 云端串行链。每步等上一次 `remoteControl` 返回再发下一步，
+    /// 步间额外 400 ms —— 云端受理到车机执行有一段延迟，
+    /// 连发太快服务端会把后续指令判成重复请求。
+    private func runChainCloud(steps: [(String, String)], index: Int) {
+        guard index < steps.count else {
+            chainRunning = false
+            appendLog("✓ 熄火锁车链全部下发完成")
+            return
+        }
+        let (title, actionName) = steps[index]
+        guard let cmd = BydWatchCommandType.fromAction(actionName) else {
+            appendLog("⚠ \(title) 无云端映射，跳过")
+            runChainCloud(steps: steps, index: index + 1)
+            return
+        }
+        session.performCloud(cmd) { [weak self] r in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch r {
+                case .success(let d):
+                    self.appendLog("✓ \(title) 已受理 \(BydWatchCloudControl.briefResult(d))")
+                case .failure(let e):
+                    // 熄火失败就不往下锁车 —— 发动机还转着锁车毫无意义，
+                    // 而且可能把车主锁在车外。
+                    self.appendLog("✗ \(title) 失败：\(e)")
+                    if index == 0 {
+                        self.chainRunning = false
+                        self.appendLog("⚠ 熄火未成功，已中止后续锁车/关窗")
+                        return
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    self.runChainCloud(steps: steps, index: index + 1)
+                }
+            }
+        }
+    }
+
+    /// 蓝牙串行链。本地帧无回执，只能靠固定间隔保证不丢。
+    private func runChainBLE(steps: [(String, String)], index: Int) {
+        guard index < steps.count else {
+            chainRunning = false
+            appendLog("✓ 熄火锁车链全部下发完成")
+            return
+        }
+        let (title, actionName) = steps[index]
+        let action: BydKeyCodes.Action
+        switch actionName {
+        case "off": action = .stall
+        case "lock": action = .lock
+        default: action = .windowClose
+        }
+        session.perform(action)
+        appendLog("[链] \(title) → 蓝牙")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.runChainBLE(steps: steps, index: index + 1)
+        }
+    }
+    /// 熄火锁车链是否正在执行。用来禁用按钮，防止连点造成两条链交错下发。
+    @Published private(set) var chainRunning: Bool = false
+
     /// 云端控车是否可用（界面用来显示提示）。
     var cloudReady: Bool { session.cloudReady }
 

@@ -227,6 +227,15 @@ public final class CarKeyStore {
     /// 控车 PIN（已 md5）。
     public func commandPwd() -> String { getValue(Self.keyPassWord) }
 
+    /// 蓝牙密码原始值（28 位 hex 时就是载荷本身，否则是明文口令）。
+    ///
+    /// 导出凭证时要原样带走 —— 不能在这里做任何规范化，
+    /// `setPasswordHex` 存的是大写 hex，`setPassword` 存的是原始大小写明文，
+    /// 两者混在一处，导出后必须能原样导回去。
+    public func passwordHex() -> String {
+        getValue(BydKeyCodes.PrefKey.bleWatchPwd)
+    }
+
     /// 车型串，界面展示与云端 `autoType` 共用。
     public func autoType() -> String { getValue(Self.keyAutoType) }
 

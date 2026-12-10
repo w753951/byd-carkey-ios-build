@@ -44,6 +44,9 @@ struct VehicleTabView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     vehicleCard
+                    // 熄火锁车一键链放在空调卡上方：这是最高频的离车动作，
+                    // 不该埋在「其他车控」折叠区里翻两次才点到。
+                    if model.isAuthorized { stallLockButton }
                     acCard
                     moreControls
                 }
@@ -308,6 +311,42 @@ struct VehicleTabView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: 熄火锁车（一键链）
+
+    /// 「熄火锁车」一键链按钮。
+    ///
+    /// 这是需求点名的入口：一次点击按 **熄火 → 锁车 → 关车窗** 顺序下发，
+    /// 而不是让用户自己点三次。串行逻辑在 `SessionModel.performStallLockChain`，
+    /// 这里只负责触发与展示执行中状态，避免连点造成两条链交错。
+    private var stallLockButton: some View {
+        Button {
+            guard !model.chainRunning else { return }
+            model.performStallLockChain()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: model.chainRunning
+                      ? "hourglass" : "power.circle.fill")
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("熄火锁车").font(.body.bold())
+                    Text("熄火 → 锁车 → 关车窗")
+                        .font(.caption2).foregroundColor(.secondary)
+                }
+                Spacer()
+                if model.chainRunning {
+                    Text("执行中").font(.caption2).foregroundColor(.orange)
+                }
+            }
+            .padding(.vertical, 13).padding(.horizontal, 14)
+            .frame(maxWidth: .infinity)
+            .background(RoundedRectangle(cornerRadius: 12)
+                .fill(Color(.tertiarySystemFill)))
+            .foregroundColor(.accentColor)
+        }
+        .buttonStyle(TapScaleStyle())
+        .disabled(model.chainRunning)
+    }
+
     // MARK: 其他车控
 
     private var moreControls: some View {
@@ -354,8 +393,14 @@ struct VehicleTabView: View {
     }
 
     /// 空调已在上面单独做了，这里排除 acOn/acOff。
+    ///
+    /// 「熄火」单独拎出去做成一键链（见下方 `stallLockButton`），
+    /// 所以这里也排除 `.stall`，否则同一个功能会出现两个入口，
+    /// 一个走单发、一个走链，用户分不清为什么结果不一样。
     private static let moreActions: [BydKeyCodes.Action] =
-        BydKeyCodes.Action.allCases.filter { $0 != .acOn && $0 != .acOff }
+        BydKeyCodes.Action.allCases.filter {
+            $0 != .acOn && $0 != .acOff && $0 != .stall
+        }
 
     private static func icon(for a: BydKeyCodes.Action) -> String {
         switch a {

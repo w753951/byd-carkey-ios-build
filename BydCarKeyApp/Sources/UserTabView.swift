@@ -38,6 +38,8 @@ struct UserTabView: View {
     @State private var editing: EditTarget?
     @State private var showQrAuth = false
     @State private var showScan = false
+    /// 导出凭证用。导出内容等价于车钥匙，弹窗里明示了这一点。
+    @State private var showExport = false
 
     private enum EditTarget: String, Identifiable {
         case plate, carName
@@ -71,6 +73,16 @@ struct UserTabView: View {
                                    title: "扫码授权钥匙",
                                    value: model.isAuthorized ? "已授权" : "未授权",
                                    valueColor: model.isAuthorized ? .green : .secondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        showExport = true
+                    } label: {
+                        rowContent(icon: "square.and.arrow.up.on.square",
+                                   title: "导出凭证",
+                                   value: model.cloudReady ? "含云端会话" : "仅蓝牙",
+                                   valueColor: model.cloudReady ? .green : .secondary)
                     }
                     .buttonStyle(.plain)
 
@@ -165,6 +177,10 @@ struct UserTabView: View {
         }
         .sheet(isPresented: $showQrAuth) {
             NavigationView { QrAuthSheet(model: model) }
+                .navigationViewStyle(.stack)
+        }
+        .sheet(isPresented: $showExport) {
+            NavigationView { CredentialExportSheet(store: model.store) }
                 .navigationViewStyle(.stack)
         }
     }

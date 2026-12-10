@@ -259,6 +259,64 @@ public enum CredentialImport {
         return out
     }
 
+    // MARK: 反向导出
+
+    /// 从存储里反向导出一份**完整**凭证 JSON（legacy + cloud_session）。
+    ///
+    /// 用途：把已导入的凭证在设备间搬运，或者把当前会话（含云端令牌）
+    /// 备份出来 —— 云端令牌会过期，重新走扫码授权要扫码要等车主确认，
+    /// 备份一份能直接用。
+    ///
+    /// 与 `templateJSON` 的区别是这里填的是**真实值**，所以调用方
+    /// 必须自己保证这份 JSON 不外泄：它等价于车钥匙。
+    public static func exportJSON(from store: CarKeyStore) -> String {
+        let legacy: [String: Any] = [
+            "ble_target_mac": store.mac(),
+            "ble_watch_pwd": store.passwordHex(),
+            "ble_watch_user_id": store.uid11(),
+            "ble_watch_vin": store.vin(),
+            "carkey_mode": store.mode() == .legacy ? "legacy" : "dk",
+        ]
+        let cloud: [String: Any] = [
+            "watch_imei": store.cloudValue(CarKeyStore.keyWatchImei),
+            "sign_token": store.cloudValue(BydKeyCodes.PrefKey.bleSignToken),
+            "encry_token": store.cloudValue(BydKeyCodes.PrefKey.bleEncryToken),
+            "identifier": store.cloudValue(CarKeyStore.keyIdentifier),
+            "identifier_type": store.cloudValue(CarKeyStore.keyIdentifierType),
+            "objective": store.cloudValue(CarKeyStore.keyObjective),
+            "app_channel": store.cloudValue(CarKeyStore.keyAppChannel),
+            "auto_type": store.cloudValue(CarKeyStore.keyAutoType),
+            "tbox_version": store.cloudValue(CarKeyStore.keyTboxVersion),
+            "app_version": store.cloudValue(CarKeyStore.keyAppVersion),
+            "vehicle_brand": store.cloudValue(CarKeyStore.keyVehicleBrand),
+            "pass_word": store.cloudValue(CarKeyStore.keyPassWord),
+        ]
+        var root: [String: Any] = ["legacy": legacy, "cloud_session": cloud]
+        if let dk = Optional(store.dkHex()), !dk.isEmpty {
+            root["dk"] = ["ble_dk_key": dk, "ble_key_no": store.keyNo()]
+        }
+        guard let d = try? JSONSerialization.data(
+            withJSONObject: root, options: [.sortedKeys]
+        ) else { return "{}" }
+        return String(decoding: d, as: UTF8.self)
+    }
+
+    /// 导出摘要：哪些字段有值、哪些缺，界面直接展示。
+    public static func exportSummary(from store: CarKeyStore) -> [String] {
+        var out: [String] = []
+        let cloudPairs: [(String, String)] = [
+            ("watch_imei", store.cloudValue(CarKeyStore.keyWatchImei)),
+            ("encry_token", store.cloudValue(BydKeyCodes.PrefKey.bleEncryToken)),
+            ("sign_token", store.cloudValue(BydKeyCodes.PrefKey.bleSignToken)),
+            ("auto_type", store.cloudValue(CarKeyStore.keyAutoType)),
+            ("pass_word", store.cloudValue(CarKeyStore.keyPassWord)),
+            ("objective", store.cloudValue(CarKeyStore.keyObjective)),
+        ]
+        for (k, v) in cloudPairs {
+            out.append(v.isEmpty ? "✗ \(k) 空" : "✓ \(k) \(v.count) 字符")
+        }
+        return out
+    }
     /// 生成一份带注释的最小模板，方便用户照格式填写。
     public static func templateJSON(vin: String = "", mac: String = "") -> String {
         let o: [String: Any] = [
