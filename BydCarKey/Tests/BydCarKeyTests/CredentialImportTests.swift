@@ -193,7 +193,10 @@ final class CredentialImportTests: XCTestCase {
 
     // MARK: - 非 28 hex 的兜底
 
-    /// 非 28 hex 的密码按明文处理（走 MD5 兜底），来源标注应变化。
+    /// 非 28 hex 的密码按明文处理：写入后 `pwd14()` 走 MD5 兜底。
+    ///
+    /// 注意 `setPassword` 写的是 `ble_watch_pwd` 键本身，所以 `pwdSource()`
+    /// 仍报 `ble_watch_pwd(hex)`；差异体现在 `pwd14()` 的非十六进制分支。
     func testPlainPasswordFallback() {
         let json = """
         {"legacy":{"ble_target_mac":"AA:BB:CC:DD:EE:FF",
@@ -206,8 +209,27 @@ final class CredentialImportTests: XCTestCase {
         defer { store.revokeAll() }
 
         CredentialImport.apply(json: json, to: store)
-        XCTAssertEqual(store.pwdSource(), "carkey_pwd(md5)")
+        XCTAssertEqual(store.passwordHex(), "MYPASSWORD", "明文应原样写入（大写归一）")
         XCTAssertEqual(store.pwd14().count, 14)
+        // 必须等于 MD5 兜底结果，而不是全零
+        XCTAssertEqual(store.pwd14(), LegacyBleFrames.pwd14(of: "MYPASSWORD"))
+    }
+
+    /// 真正的明文口令回落键 `carkey_pwd` 才报 `carkey_pwd(md5)`。
+    ///
+    /// `setValue` 是私有的，所以直接写 UserDefaults（前缀 `carkey_store.`）。
+    func testCarkeyPwdSource() {
+        let suite = "test.import.carkeypwd"
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let store = CarKeyStore(suiteName: suite)
+        let d = UserDefaults(suiteName: suite)!
+        d.set("plainpass", forKey: "carkey_store." + BydKeyCodes.PrefKey.carkeyPwd)
+        d.synchronize()
+
+        XCTAssertEqual(store.pwdSource(), "carkey_pwd(md5)")
+        XCTAssertEqual(store.pwd14(), LegacyBleFrames.pwd14(of: "plainpass"))
     }
 
     // MARK: - DK 兜底

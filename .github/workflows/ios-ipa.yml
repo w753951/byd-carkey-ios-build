@@ -79,9 +79,25 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
+          DEV0="$(xcode-select -p)"
+          echo "--- 装前现状 ---"
+          ls "$DEV0/Platforms/iPhoneOS.platform/Developer/SDKs" 2>/dev/null || echo "(无 SDK)"
+
+          # 关键前置：Xcode 16.2 首次使用必须先 runFirstLaunch，
+          # 否则 CoreSimulator 服务未起来，downloadPlatform 会直接报
+          #   "Finding content...Unable to connect to simulator."
+          # 而 continue-on-error 会把它掩盖成 success（上一轮就是这样）。
+          echo "--- 预热 first launch ---"
+          sudo xcodebuild -runFirstLaunch > /tmp/firstlaunch.log 2>&1 \
+            || echo "(runFirstLaunch 返回非零，继续)"
+          tail -5 /tmp/firstlaunch.log || true
+          sudo xcrun simctl list runtimes > /tmp/simruntimes.log 2>&1 \
+            || echo "(simctl 仍不可用)"
+          tail -5 /tmp/simruntimes.log || true
+
           echo "开始下载 iOS platform（体积较大，耐心等）"
-          # macOS runner 上没有 GNU timeout（会报 "timeout: command not found"，
-          # 之前被 continue-on-error 掩盖成 success）。改用后台 + 轮询实现超时。
+          # macOS runner 上没有 GNU timeout（会报 "timeout: command not found"）。
+          # 改用后台 + 轮询实现超时。
           xcodebuild -downloadPlatform iOS > /tmp/dlplatform.log 2>&1 &
           DLPID=$!
           WAITED=0
@@ -97,13 +113,21 @@ jobs:
           done
           wait "$DLPID" 2>/dev/null || echo "(downloadPlatform 返回非零)"
           tail -30 /tmp/dlplatform.log || true
+
           echo "--- 下载后复查 ---"
           DEV="$(xcode-select -p)"
           ls "$DEV/Platforms/iPhoneOS.platform/Developer/SDKs" 2>/dev/null || echo "(无 SDK)"
           ls "$DEV/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes" 2>/dev/null \
             || echo "(仍无 runtime)"
-          # 关键：确认 iPhoneOS SDK 真的存在，否则后续 archive 必然失败
-          xcrun --sdk iphoneos --show-sdk-version || echo "(无 iphoneos SDK)"
+
+          # 真正决定后续能否 archive 的是「iphoneos SDK 是否存在」。
+          # 只要 SDK 在，就用 build -sdk iphoneos 绕过 destination 解析。
+          echo "--- iphoneos SDK ---"
+          if xcrun --sdk iphoneos --show-sdk-version; then
+            echo "SDK 就绪，后续可走 build -sdk iphoneos 兜底路径"
+          else
+            echo "(无 iphoneos SDK) —— 本路真正不可用，交由 A 路（macos-13）出包"
+          fi
 
       - name: 安装 XcodeGen
         run: |
@@ -183,7 +207,56 @@ jobs:
           fi
 
           if [ "$ok" != "1" ]; then
-            echo "=== 三种方案都失败，打印诊断 ==="
+            echo "=== archive 三条路都失败，改用 build -sdk iphoneos 兜底 ==="
+            # 为什么这条能成：archive 这个 action 强制要求先解析出一个
+            # 设备 destination（generic/platform=iOS 也会被拒：
+            # "error:iOS 18.2 is not installed"）。而 build 不需要 destination，
+            # 只要 SDK 存在就能产出 .app —— 这正是「补装 platform 失败但 SDK
+            # 本来就在（iPhoneOS18.2.sdk）」这个环境下的唯一可行路径。
+            set +e
+            xcodebuild \
+              -project BydCarKeyApp.xcodeproj \
+              -scheme BydCarKeyApp \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath "$RUNNER_TEMP/dd" \
+              IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY= \
+              ENABLE_BITCODE=NO \
+              ONLY_ACTIVE_ARCH=NO \
+              build > ../archive.log 2>&1
+            rc=$?
+            set -e
+            tail -20 ../archive.log
+            echo "build 退出码: $rc"
+            if [ "$rc" -eq 0 ] && grep -q "BUILD SUCCEEDED" ../archive.log; then
+              APP="$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" \
+                     -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
+              if [ -n "$APP" ]; then
+                echo "找到 .app: $APP"
+                mkdir -p "$ARCHIVE/Products"
+                rm -rf "$ARCHIVE/Products/Applications"
+                mkdir -p "$ARCHIVE/Products/Applications"
+                cp -R "$APP" "$ARCHIVE/Products/Applications/"
+                # 手工补一份最小 Info.plist（避免 heredoc 在 YAML 缩进下
+                # 定界符对不齐的问题）
+                printf '%s\n' \
+                  '<?xml version="1.0" encoding="UTF-8"?>' \
+                  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+                  '<plist version="1.0"><dict><key>ApplicationProperties</key><dict/></dict></plist>' \
+                  > "$ARCHIVE/Info.plist"
+                ok=1
+                echo "兜底路径组装 xcarchive 成功"
+              else
+                echo "build 成功但没找到 .app"
+              fi
+            fi
+          fi
+
+          if [ "$ok" != "1" ]; then
+            echo "=== 所有方案都失败，打印诊断 ==="
             echo "--- SDK ---"; xcodebuild -showsdks 2>&1 | head -30 || true
             echo "--- destinations ---"
             xcodebuild -project BydCarKeyApp.xcodeproj -scheme BydCarKeyApp \
