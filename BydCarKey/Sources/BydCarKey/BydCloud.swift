@@ -11,12 +11,31 @@
 //          content-type: application/json; charset=UTF-8
 //          user-agent: okhttp/4.12.0
 //          version / platform: ANDROID / BrandFlag   (仅国内 CN 环境)
-//  Body:   {"request": Wbsk.encode(compactJSON)}
-//  Resp:   {"response": "<base64 串>"} → Wbsk.decode
+//  Body:   {"request": WatchChan.b(compactJSON, "F", device, token)}
+//  Resp:   {"response": "<F 前缀 base64 串>"} → WatchChan.c(...)
 //  ```
 //
+//  === 重要：这里用错了加密器，且是已知未完成项 ===
+//
+//  Android 侧请求通道是 `com.qinl.car.pub.cloud.WatchChan`，它内部调
+//  `com.wbsk.CryptoTool.aesEncryptByteArr`（纯 native，白盒 AES）。
+//  那个 native 库自带**一套独立的 1281 张 256 字节置换表**
+//  （位于 libwbsk_crypto_tool.so 偏移 0x00b250..0x05b34f，共 327,936 B），
+//  与 assets 里 `wbsk_tables.json` 那套**完全无关**（实测 0/16 命中）。
+//
+//  本文件当前用的是 `Wbsk`（Java 白盒，服务 WatchCipher 的签名与内层
+//  `encryData`），**不是**请求通道。所以 DK 出码会稳定得到业务码 224
+//  「密文解不开」——不是路径错、不是参数错，是加密器不对。
+//
+//  影响范围：**只影响 DK（新协议）车**。老协议车不发云请求，
+//  走 `QrAuthSheet` 的 legacy 分支纯本地录入，与本文件无关。
+//
+//  要真正修好，唯一干净的路子是动态调用那份 .so（静态重建 327 KB 表
+//  加表间连线逻辑成本过高）。在那之前，别在这里继续猜表 ——
+//  `dl_re/` 下 30,336 组暴力尝试全部归零，已证伪。
+//
 //  === 设计要点 ===
-//  · 加密层复用已移植且逐字节验证过的 Wbsk，不重写。
+//  · 加密层复用已移植且逐字节验证过的 Wbsk（对签名、内层 encryData 是**正确**的）。
 //  · 本文件只管「通道」：组包、发请求、解包、错误归一化。
 //    业务语义（登录 / 二维码轮询 / 车辆绑定）放在 BydQrAuth.swift。
 //  · 时间单位：本层全部用秒（TimeInterval），与 BleAutoGuard 侧一致。
