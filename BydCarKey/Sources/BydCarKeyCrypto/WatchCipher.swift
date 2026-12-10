@@ -108,14 +108,31 @@ public enum WatchCipher {
         let inLength = data.count
         let keyLength = key.count
 
+        // === 致命细节：CCOptions(0) 不等于 PKCS7 ===
+        // CommonCrypto 的选项位：
+        //   kCCOptionPKCS7Padding = 1
+        //   kCCOptionECBMode      = 2
+        // 传 0 的语义是「CBC + **不填充**」。不填充时 CCCrypt 要求明文长度
+        // 必须是块大小的整数倍，否则直接返回 kCCParamError(-4303)。
+        // 之前这里写成 CCOptions(0) 并注释「0 = CBC + PKCS7」是错的，
+        // 导致 "hello"(5B) 这类输入全部 -4303、空串被加密成 0 字节。
+        // Android 侧 Cipher.getInstance("AES/CBC/PKCS5Padding") 用满 16 字节块，
+        // 所以这里必须显式带上 kCCOptionPKCS7Padding。
+        let options = CCOptions(kCCOptionPKCS7Padding)
+
+        // 空输入 + PKCS7 时 CCCrypt 需要非 nil 的输入指针，否则也可能 -4303。
+        // Swift 里空数组的 withUnsafeBytes 会给出 nil baseAddress，
+        // 所以给一个 1 字节的占位缓冲并传 inLength = 0。
+        let inBuf: [UInt8] = data.isEmpty ? [0] : data
+
         let status = key.withUnsafeBytes { keyPtr -> CCCryptorStatus in
             iv.withUnsafeBytes { ivPtr -> CCCryptorStatus in
-                data.withUnsafeBytes { inPtr -> CCCryptorStatus in
+                inBuf.withUnsafeBytes { inPtr -> CCCryptorStatus in
                     out.withUnsafeMutableBytes { outPtr -> CCCryptorStatus in
                         CCCrypt(
                             CCOperation(encrypt ? kCCEncrypt : kCCDecrypt),
                             CCAlgorithm(kCCAlgorithmAES),
-                            CCOptions(0),           // 0 = CBC + PKCS7 填充
+                            options,
                             keyPtr.baseAddress, keyLength,
                             ivPtr.baseAddress,
                             inPtr.baseAddress, inLength,

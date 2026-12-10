@@ -364,7 +364,9 @@ private struct ImportSection: View {
                             model.appendLog("导入凭证：\(r.legacyReady ? "成功" : "不完整")")
                             showEditor = false
                         }
-                        .bold()
+                        // 注意：Button 上的 .bold() 是 View.bold()，iOS 16+ 才有。
+                        // iOS 15 下要写 .fontWeight(.bold)。（Text.bold() 才是 13+ 可用。）
+                        .fontWeight(.bold)
                     }
                 }
                 .padding()

@@ -578,7 +578,9 @@ struct QrAuthView: View {
                             showSessionEditor = false
                         }
                     }
-                    .bold()
+                    // Button 上的 .bold() 是 View.bold()，iOS 16+ 才有；
+                    // iOS 15 必须用 .fontWeight(.bold)。
+                    .fontWeight(.bold)
                 }
             }
             .padding()
