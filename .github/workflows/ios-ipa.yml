@@ -3,22 +3,23 @@ name: iOS IPA
 # ============================================================================
 # 目标：在 GitHub 托管的 macOS runner 上真实编译出可安装到 iOS 15 的 IPA。
 #
-# 【为什么用 matrix 跑两个 runner】
-# 实测得到的硬事实（来自 check-run annotations，不是猜测）：
-#   1) macos-14 在这个账户下被解析成 'macos-14-arm64-us-xl'，且
-#      annotation 明确写 "The configuration 'macos-14-arm64-us-xl' is not
-#      supported" —— 作业 1 秒内被取消，runner_id 恒为 0，从未分配机器。
-#   2) macos-15 每次都能拿到机器（runner_id 1000001292~1294 实测），
-#      但它预装的 Xcode 16.2 只有 iPhoneOS18.2.sdk，没有装 iOS platform
-#      运行时，导致 destination 解析失败：
-#      "iOS 18.2 is not installed"
-#      —— 这个问题可以用 xcodebuild -downloadPlatform iOS 修好。
-#   3) ubuntu-latest 正常（对照组），说明账户与 Actions 调度本身没问题。
+# 【三个镜像的实测结论（2026-12-10，probe run 48444051193，不是猜测）】
+#   macos-13  → 永久 queued，runner_id 恒为 0。该镜像已退役，永远拿不到机器。
+#               它会一直占着矩阵直到 timeout-minutes 到点，把整个 run 拖死。
+#   macos-14  → 立刻 cancelled，runner_id=0。
+#               annotation: "The configuration 'macos-14-arm64-us-xl' is not supported"。
+#   macos-15  → success，runner_id 1000001345，Xcode 16.4，iphoneos SDK 18.5。
 #
-# 因此两条路并行试，fail-fast: false，谁先成功谁就出包：
-#   A. macos-13 + Xcode 15.2 —— Intel 机器，自带完整 iPhoneOS platform，
-#      最可能一次成功。
-#   B. macos-15 + Xcode 16.2 + downloadPlatform iOS —— 兜底，多花几分钟下载。
+# 所以矩阵只留 macos-15 一条路，且不需要 downloadPlatform ——
+# 16.4 镜像自带 iphoneos18.5 SDK（探针实测 `xcrun --sdk iphoneos --show-sdk-version` = 18.5）。
+# 之前的 `error:iOS 18.2 is not installed` 是 Xcode 16.2 镜像的问题，16.4 上不复现。
+#
+# 【历史坑，留在注释里避免重犯】
+#   - 私有仓库的 macOS runner 要计费，账户付款不过时 job 直接不派发
+#     （annotation: "recent account payments have failed"）。本仓库是 public，不计量。
+#   - macOS runner 没有 GNU timeout，用后台 PID + 轮询实现超时。
+#   - archive 这个 action 强制要求能解析出设备 destination；即使
+#     generic/platform=iOS 也可能被拒。兜底走 `build -sdk iphoneos`。
 # ============================================================================
 
 on:
@@ -39,14 +40,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-13
-            xcode: "15.2"
-            tag: macos13-xcode15.2
-            dlplatform: "no"
           - os: macos-15
-            xcode: "16.2"
-            tag: macos15-xcode16.2
-            dlplatform: "yes"
+            xcode: "16.4"
+            tag: macos15-xcode16.4
+            dlplatform: "no"
 
     steps:
       - name: 检出代码
@@ -55,7 +52,10 @@ jobs:
       - name: 选择 Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: ${{ matrix.xcode }}
+          # 不要写死小版本号：镜像会随 GitHub 滚动升级
+          # （实测 2026-12 的 macos-15 已从 16.2 升到 16.4，写死 16.2 会直接找不到）。
+          # latest-stable 会选镜像里最新的正式版 Xcode。
+          xcode-version: latest-stable
 
       - name: 环境自检
         run: |
@@ -83,10 +83,11 @@ jobs:
           echo "--- 装前现状 ---"
           ls "$DEV0/Platforms/iPhoneOS.platform/Developer/SDKs" 2>/dev/null || echo "(无 SDK)"
 
-          # 关键前置：Xcode 16.2 首次使用必须先 runFirstLaunch，
+          # 关键前置：Xcode 首次使用时必须先 runFirstLaunch，
           # 否则 CoreSimulator 服务未起来，downloadPlatform 会直接报
           #   "Finding content...Unable to connect to simulator."
-          # 而 continue-on-error 会把它掩盖成 success（上一轮就是这样）。
+          # 之前 continue-on-error 把这次失败掩盖成了 success。
+          # 注意：16.4 镜像自带 iphoneos SDK，本步只是保险，不是必需。
           echo "--- 预热 first launch ---"
           sudo xcodebuild -runFirstLaunch > /tmp/firstlaunch.log 2>&1 \
             || echo "(runFirstLaunch 返回非零，继续)"
@@ -126,7 +127,7 @@ jobs:
           if xcrun --sdk iphoneos --show-sdk-version; then
             echo "SDK 就绪，后续可走 build -sdk iphoneos 兜底路径"
           else
-            echo "(无 iphoneos SDK) —— 本路真正不可用，交由 A 路（macos-13）出包"
+            echo "(无 iphoneos SDK) —— 本路真正不可用"
           fi
 
       - name: 安装 XcodeGen
@@ -137,9 +138,9 @@ jobs:
           fi
           xcodegen --version
 
-      # 单测只在 A 路跑，避免两个 job 重复消耗时间
+      # 现在矩阵只剩一条路，单测就直接跑（原条件 matrix.os == 'macos-13'
+      # 会让它永远跳过 —— macos-13 已退役，不再出现在矩阵里）。
       - name: 先跑既有单测
-        if: matrix.os == 'macos-13'
         id: tests
         continue-on-error: true
         working-directory: BydCarKey
