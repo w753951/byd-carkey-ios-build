@@ -34,22 +34,24 @@ struct QrAuthSheet: View {
     @ObservedObject var model: SessionModel
     @Environment(\.presentationMode) private var presentationMode
 
-    /// 本车是不是老协议（legacy）。在 `init` 里定死，不在 `onAppear` 里算。
+    /// 是否显示录入面板（而不是 DK 云链）。
     ///
-    /// === 为什么必须这样分流（这是「扫码授权钥匙」一直失败的真正原因）===
+    /// === 为什么不能只看 `store.isLegacy()`（这是这次真正漏掉的一环）===
     ///
-    /// 这张面板原来只有一条路：`BydQrAuth` 出码 → 轮询 → 换 DK → 落库。
-    /// 那条路是**新协议（DK）专用**的云端授权。
+    /// `CarKeyStore.mode()` 在没有写入任何键时**默认返回 `.dk`**。
+    /// App 刚装上、库还空着，`carkey_mode` 根本不存在 → 判定成 dk
+    /// → 直接拿空云会话去出码 → 必然 216 / 224。
     ///
-    /// 而本车 `carkey_mode = legacy`：车上根本不存在 DK 这一个东西，
-    /// 云链路走到底也换不出一个能用的 DK。所以它失败是结构性的，
-    /// 不是"加解密还没调通"——后者只是失败信息长得像而已，
-    /// 把人一路往密码学细节里带。
+    /// 所以真正的判据是「**有没有可用的 DK 凭据**」，不是模式名叫什么：
+    ///   · 模式是 dk 且 `key()` 能返回凭证  → 才走云链
+    ///   · 其它一切情况（含库空的首次启动）→ 走录入
     ///
-    /// 老协议要的东西只有一个来源：**已经绑定成功的那套蓝牙钥匙材料**
-    /// （车机 MAC + 11 位用户标识 + 14 字节密码载荷）。有了它就能直接控车，
-    /// 一次云请求都不用发。所以 legacy 分支做成纯本地录入。
+    /// 这样「首次安装」和「明确是老协议车」都能落到录入面板上，
+    /// 而真正的 DK 车录入完也会因为拿到凭证而正常走云链。
     @State private var isLegacy: Bool
+
+    /// 用户主动要求改用 DK 云链（录入面板上的「我是新协议车」按钮）。
+    @State private var wantCloud = false
 
     /// 老协议录入字段。
     @State private var legacyMac = ""
@@ -65,9 +67,10 @@ struct QrAuthSheet: View {
 
     init(model: SessionModel) {
         _model = ObservedObject(wrappedValue: model)
-        // 直接读库里的真实模式。注意 `CarKeyStore.mode()` 先读 `carkey_mode`
-        // 再回落 `ble_proto_mode`，和 Android 侧一致，不要在这里另立判断。
-        _isLegacy = State(initialValue: model.store.isLegacy())
+        let store = model.store
+        // 有可用 DK 凭据才允许走云链 —— 见上面 isLegacy 的注释。
+        let usableDk = (store.mode() == .dk) && (store.key() != nil)
+        _isLegacy = State(initialValue: !usableDk)
     }
 
     @State private var stateText = "未开始"
@@ -89,13 +92,13 @@ struct QrAuthSheet: View {
 
     var body: some View {
         Group {
-            if isLegacy {
+            if isLegacy && !wantCloud {
                 legacyBody
             } else {
                 cloudBody
             }
         }
-        .navigationTitle(isLegacy ? "录入蓝牙钥匙" : "扫码授权钥匙")
+        .navigationTitle((isLegacy && !wantCloud) ? "录入蓝牙钥匙" : "扫码授权钥匙")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear(perform: bootstrap)
         .onDisappear {
@@ -159,6 +162,27 @@ struct QrAuthSheet: View {
                         + "直接填入，不要再做哈希。",
                     tint: .blue
                 )
+
+                // 万一真是新协议（DK）车，从这里切过去。
+                // 之前面板不给人任何出口，DK 车和空库都被困在同一条必败的云链上。
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("不是老协议车？").font(.caption.bold())
+                    Text("如果你的车是新协议（DK），钥匙是 32 位十六进制，"
+                         + "请走云端扫码授权。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("改用新协议 → 云端扫码授权") {
+                        wantCloud = true
+                        // 视图重建后 `onAppear` 不会再触发，直接启动云链。
+                        bootstrap()
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.callout)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.gray.opacity(0.10)))
             }
             .padding(18)
         }
@@ -413,11 +437,11 @@ struct QrAuthSheet: View {
     // MARK: 流程
 
     private func bootstrap() {
-        // 老协议：不启动任何云流程，只把库里已有的值回填到输入框。
+        // 录入模式：不启动任何云流程，只把库里已有的值回填到输入框。
         //
-        // 这一步是整张面板能不能用的分水岭。原来 legacy 车也被拉去出码，
+        // 这一步是整张面板能不能用的分水岭。原来空库 / 老协议车也被拉去出码，
         // 出码必然失败，失败信息长得像密码学问题，于是排查方向被彻底带偏。
-        if isLegacy {
+        if isLegacy && !wantCloud {
             let store = model.store
             legacyMac = store.mac()
             legacyUid = store.uid11()
@@ -427,8 +451,11 @@ struct QrAuthSheet: View {
             if store.hasLegacy() {
                 legacyOK = true
                 legacyMsg = "库里已有可用凭证（\(store.pwdSource())），可直接控车；如要换车再改上面四项。"
+            } else {
+                legacyOK = false
+                legacyMsg = "库里还没有可用凭证，填好下面四项后点「保存」。"
             }
-            appendLog("模式：老协议（密码）· 不走云端，直接蓝牙控车")
+            appendLog("模式：录入 · 不走云端")
             appendLog("当前凭证：\n" + store.describe())
             return
         }
