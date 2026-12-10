@@ -98,19 +98,58 @@ public enum BydKeyCodes {
     /// 注意与 `FunctionCode` 的命名差异：`unlock` 线上是 0x05，`lock` 是 0x07。
     /// `MicroUnlockGate.actionCn` 明确显示 "上锁 0x07" / "解锁 0x05"，
     /// 因此这里以线上字节为准。
+    ///
+    /// ═══════════════════════════════════════════════════════════════
+    /// 取值来源与修正记录
+    /// ═══════════════════════════════════════════════════════════════
+    ///
+    /// 本表来自 `BtJniUtils` 的功能码常量，并用 MuMu 里
+    /// `createCtrlCmdFrameWithDefaultUserInfo(pwd, code)` 的
+    /// 14 组实测帧（见 `dl_re/dump/avalanche.json` 的 `ctrl` 段）逐一对齐：
+    /// 只有出现在实测帧表里的功能码才是车机真正认识的。
+    ///
+    /// 早期版本有 4 个码是错的，会让车机执行**完全不同的动作**：
+    ///
+    /// | 成员          | 旧值（错） | 现值（实测） | 后果                     |
+    /// |--------------|-----------|-------------|--------------------------|
+    /// | `acOff`      | `0x04`    | `0x08`      | 关空调发成了未定义码，无效 |
+    /// | `windowClose`| `0x06`    | `0x0C`      | 升窗发成未定义码，无效     |
+    /// | `trunk`      | `0x0C`    | `0x1A`      | 开尾门变成了升窗！         |
+    /// | `stall`      | `0x10`    | `0x09`      | 熄火发成了转向灯！         |
+    ///
+    /// 实测帧表的 14 个功能码是：
+    /// `2, 3, 5, 7, 8, 9, 10, 12, 16, 22, 24, 26, 64, 67`。
     public enum WireCode: UInt8 {
-        case unlock = 0x05
+        /// 启动引擎（不挂挡）。实测帧 `c2`。
         case startEngine = 0x02
+        /// 开空调。实测帧 `c3`。
         case acOn = 0x03
-        case acOff = 0x04
-        case windowClose = 0x06
+        /// 解锁四门。实测帧 `c5`。
+        case unlock = 0x05
+        /// 上锁。实测帧 `c7`。
         case lock = 0x07
+        /// 关空调。实测帧 `c8`。旧值 0x04 错误。
+        case acOff = 0x08
+        /// 熄火。实测帧 `c9`。旧值 0x10 错误（0x10 是转向灯）。
+        case stall = 0x09
+        /// 寻车。实测帧 `c10`。
         case searchAuto = 0x0A
-        case trunk = 0x0C
-        case stall = 0x10
+        /// 升窗。实测帧 `c12`。旧值 0x06 错误。
+        case windowClose = 0x0C
+        /// 打左转向。实测帧 `c16`。
+        case turnLeft = 0x10
+        /// 闪灯。实测帧 `c22`（0x16）。
         case flashLight = 0x16
+        /// 关电尾门。实测帧 `c24`（0x18）。
         case closeRearDoor = 0x18
+        /// 开电尾门。实测帧 `c26`（0x1A）。旧值 `trunk` 曾误用 0x0C。
         case openRearDoor = 0x1A
+        /// 开尾门（语义别名，等同 `openRearDoor`）。
+        public static let trunk = WireCode.openRearDoor
+        /// 进入 TCP 通道。实测帧 `c64`。
+        case tcpEnter = 0x40
+        /// 退出 TCP 通道。实测帧 `c67`（0x43）。
+        case tcpExit = 0x43
     }
 
     /// 兼容旧命名的别名表（`BydKeyCodes.commandCodes` 的 fallback 值）。

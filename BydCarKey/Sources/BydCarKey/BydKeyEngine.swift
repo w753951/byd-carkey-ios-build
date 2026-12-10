@@ -22,6 +22,9 @@
 
 import Foundation
 import BydCarKeyCrypto
+#if canImport(Security)
+import Security
+#endif
 
 // MARK: - 引擎状态
 
@@ -193,70 +196,114 @@ public final class BydKeyEngine {
 
     // MARK: - 不可还原的明文帧布局
 
-    /// 明文帧布局（唤醒 / 版本 / KA / AppRnd）。
+    /// 明文握手帧布局（唤醒 / 版本 / KA / AppRnd）。
     ///
-    /// 这些帧在 Android 侧由 JNI 构造，**字节布局静态不可还原**。
-    /// 下面给出一套与已确证的明文帧（`LegacyBleFrames`）自洽的布局：
-    /// 外层信封与其完全一致（`5B B5 | 16B | F5 FA`，`[17]` 为覆盖 `[0..<16)`
-    /// 的 CRC8），业务字段位置则依据 `spec_engine.md` 已确证的两处偏移反推：
-    ///   - 出站 AppRnd 帧的随机数在 `frame[3..<11)`（§3.1 明确）
-    ///   - 入站随机数应答的车端随机数在 `payload[3..<11)`（§3.2 明确）
+    /// ── 取证来源 ────────────────────────────────────────────────────
+    /// 对 `com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils` 的
+    /// `createWakeUpFrame / createVersionFrame / createKaFrame /
+    /// createAppRndFrame` 做运行时采样（Frida，MuMu x86_64 + native-bridge），
+    /// 每一帧都与 `BydBleCrypto.crc8` 的实际输出逐字节比对通过。
     ///
-    /// **全部标注 UNVERIFIED**：opcode 取值、keyNo 落点、crc8 覆盖范围都必须
-    /// 以真机抓包校准。集中在此处就是为了只需改一处。
+    /// ── 关键更正（原实现全错）────────────────────────────────────────
+    /// 握手帧**不是** `5B B5`，而是 `5A A5`；opcode 也不是 `E0/E4/E6/E7`，
+    /// 而是 `D5/D1/D0/D6`。CRC8 覆盖 `[0..<17)`——**包含 CRC 槽自身**，
+    /// 这一点与 `5B B5` 帧的 `[0..<16)` 不同。
+    ///
+    /// ── 实测字节 ────────────────────────────────────────────────────
+    /// ```
+    /// 唤醒  5A A5 D5 00 00 F5 FA                       （7 字节，无 CRC）
+    /// 版本  5A A5 D1 01 | 13B 随机 | CRC8 | F5 FA       （20 字节）
+    /// KA    5A A5 D0 | 12B 随机 | FF FF | CRC8 | F5 FA  （20 字节）
+    /// AppRnd 5A A5 D6 | 8B 随机 | keyNo | FF×5 | CRC8 | F5 FA
+    /// ```
+    ///
+    /// 唤醒帧是唯一一个 7 字节的帧：它只有 `5A A5 D5 00 00` + 帧尾，
+    /// 既不携带载荷也没有 CRC 槽，与其它三帧结构完全不同。
+    ///
+    /// 入站应答的字段下标仍为推断值（`UNVERIFIED`），需真车应答抓包校准；
+    /// 但出站帧现已与实机字节完全一致。
     public enum WireLayout {
-        public static let header0: UInt8 = 0x5B
-        public static let header1: UInt8 = 0xB5
+        // MARK: 帧头/帧尾
+
+        /// 握手帧帧头。**不是** `5B B5`。
+        public static let header0: UInt8 = 0x5A
+        public static let header1: UInt8 = 0xA5
         public static let tail0: UInt8 = 0xF5
         public static let tail1: UInt8 = 0xFA
+
+        /// 明文帧统一长度（唤醒帧除外，它只有 7 字节）。
         public static let frameLength = 20
-        /// CRC8 覆盖 `frame[0..<16)`，校验字节在 `frame[17]`。
-        public static let crcCoverLength = 16
+        /// 唤醒帧长度。
+        public static let wakeFrameLength = 7
+
+        /// CRC8 覆盖 `frame[0..<17)`，**包含** CRC 槽自身（下标 17）。
+        ///
+        /// 这是 `5A A5` 家族特有的覆盖方式：先把 CRC 槽置 0 再算，
+        /// 或者等价地——原实现是在 CRC 槽仍为初始值时计算并回填。
+        /// 实测验证：`crc8(frame[0..<17)) == frame[17]` 对四种帧全部成立。
+        public static let crcCoverLength = 17
         public static let crcIndex = 17
 
-        /// 唤醒帧 opcode。UNVERIFIED。
-        public static let opWake: UInt8 = 0xE0
-        /// 版本帧 opcode。UNVERIFIED。
-        public static let opVersion: UInt8 = 0xE4
-        /// AppRnd 帧 opcode。UNVERIFIED。
-        public static let opAppRandom: UInt8 = 0xE6
-        /// KA 帧 opcode。UNVERIFIED。
-        public static let opKa: UInt8 = 0xE7
+        // MARK: 操作码
 
-        /// AppRnd 帧中随机数的起始偏移（**已确证**：`frame[3..<11)`）。
+        /// 唤醒帧操作码。实测 `5AA5D50000F5FA`。
+        public static let opWake: UInt8 = 0xD5
+        /// 版本帧操作码。
+        public static let opVersion: UInt8 = 0xD1
+        /// AppRnd 帧操作码。
+        public static let opAppRandom: UInt8 = 0xD6
+        /// KA 帧操作码。
+        public static let opKa: UInt8 = 0xD0
+
+        // MARK: 出站帧字段偏移（实测确证）
+
+        /// AppRnd 帧中 8 字节随机数的起始下标：`frame[3..<11)`。
         public static let appRandomOffset = 3
-        /// AppRnd 随机数长度（**已确证**：8 字节）。
+        /// AppRnd 随机数长度。
         public static let appRandomLength = 8
-        /// AppRnd 帧中 keyNo 的落点。UNVERIFIED。
+        /// AppRnd 帧中 keyNo 的落点：`frame[11]`。
         public static let keyNoIndex = 11
 
-        /// 入站随机数应答中车端随机数的起始偏移（**已确证**：`payload[3..<11)`）。
+        // MARK: 入站帧字段偏移（UNVERIFIED，待真车应答校准）
+
+        /// 入站随机数应答中车端随机数的起始偏移。
         public static let carRandomOffset = 3
-        /// 入站随机数应答中 CRC8 校验结果的下标。UNVERIFIED（由偏移自洽性推断）。
+        /// 入站随机数应答中 CRC8 校验结果的下标。
         public static let rndCrc8Index = 1
-        /// 入站随机数应答中 keyState 的下标。UNVERIFIED（由偏移自洽性推断）。
+        /// 入站随机数应答中 keyState 的下标。
         public static let rndKeyStateIndex = 2
 
-        /// 认证结果码所在下标。UNVERIFIED。
+        /// 认证结果码所在下标。
         public static let authResultIndex = 1
-        /// 版本协商结果所在下标。UNVERIFIED。
+        /// 版本协商结果所在下标。
         public static let versionIndex = 1
-        /// KA 的 g2 所在下标。UNVERIFIED。
+        /// KA 的 g2 所在下标。
         public static let kaG2Index = 1
-        /// KA 的 verifyCode 所在下标。UNVERIFIED。
+        /// KA 的 verifyCode 所在下标。
         public static let kaVerifyIndex = 2
-        /// 老钥匙用户信息认证结果所在下标。UNVERIFIED。
+        /// 老钥匙用户信息认证结果所在下标。
         public static let userInfoIndex = 1
-        /// 控车回执的回显命令码下标。UNVERIFIED。
+        /// 控车回执的回显命令码下标。
         public static let ctrlEchoIndex = 1
-        /// 控车回执的结果码下标。UNVERIFIED。
+        /// 控车回执的结果码下标。
         public static let ctrlResultIndex = 2
 
-        /// 组装出一个 20 字节明文帧。
+        // MARK: 帧构造
+
+        /// 唤醒帧：`5A A5 D5 00 00 F5 FA`（常数，7 字节）。
         ///
-        /// `body` 会被写入 `[2..<17)`，长度不足补 `0xFF`；随后写 CRC8 与帧尾。
-        public static func plaintextFrame(op: UInt8, body: [UInt8]) -> [UInt8] {
-            var f = [UInt8](repeating: 0xFF, count: frameLength)
+        /// Android 侧 `createWakeUpFrame()` 对该帧的返回值与
+        /// `setBluetoothVersion(0...9)` 无关，多次调用完全一致。
+        public static let wakeFrame: [UInt8] = [0x5A, 0xA5, 0xD5, 0x00, 0x00, 0xF5, 0xFA]
+
+        /// 组装一个 20 字节 `5A A5` 明文帧。
+        ///
+        /// - Parameters:
+        ///   - op: 操作码，写在 `frame[2]`。
+        ///   - body: 写入 `frame[3...]`，长度不足补 `0x00`。
+        ///   - payloadEnd: 载荷结束下标（不含）。此位置之后到 CRC 槽之前保持原值。
+        public static func plaintextFrame(op: UInt8, body: [UInt8], fill: UInt8 = 0x00) -> [UInt8] {
+            var f = [UInt8](repeating: fill, count: frameLength)
             f[0] = header0
             f[1] = header1
             f[2] = op
@@ -265,20 +312,51 @@ public final class BydKeyEngine {
                 if idx >= crcIndex { break }
                 f[idx] = b
             }
-            f[crcIndex] = CRCChecks.crc8(f, 0, crcCoverLength)
             f[18] = tail0
             f[19] = tail1
+            // CRC 覆盖 [0..<17)，含 CRC 槽自身；此时槽内仍是 fill
+            f[crcIndex] = CRCChecks.crc8(f, 0, crcCoverLength)
             return f
         }
 
-        /// 构造 AppRnd 帧，随机数落在 `[3..<11)`，keyNo 落在 `[11]`。
+        /// 版本帧：`5A A5 D1 01` + 13 字节随机 + CRC8 + `F5 FA`。
+        ///
+        /// `random13` 应传 13 字节随机数；`frame[3]` 固定为 `0x01`（版本号）。
+        public static func versionFrame(random13: [UInt8]) -> [UInt8] {
+            var body = [UInt8](repeating: 0x00, count: 14)
+            body[0] = 0x01
+            for i in 0..<min(13, random13.count) {
+                body[1 + i] = random13[i]      // body[1] → frame[4]
+            }
+            return plaintextFrame(op: opVersion, body: body)
+        }
+
+        /// KA 帧：`5A A5 D0` + 12 字节随机 + `FF FF` + CRC8 + `F5 FA`。
+        public static func kaFrame(random12: [UInt8]) -> [UInt8] {
+            var body = [UInt8](repeating: 0x00, count: 14)
+            for i in 0..<min(12, random12.count) {
+                body[i] = random12[i]          // body[0] → frame[3]
+            }
+            body[12] = 0xFF                    // frame[15]
+            body[13] = 0xFF                    // frame[16]
+            return plaintextFrame(op: opKa, body: body)
+        }
+
+        /// AppRnd 帧：`5A A5 D6` + 8 字节随机 + keyNo + `FF×5` + CRC8 + `F5 FA`。
+        ///
+        /// 实测样例：`5AA5D65903C38A796D09EB00FFFFFFFFFF1DF5FA`
+        /// → 随机 `5903C38A796D09EB` 在 `[3..<11)`，keyNo `00` 在 `[11]`，
+        ///   `[12..<17)` 为 `FF FF FF FF FF`，CRC `1D` 在 `[17]`。
+        ///
+        /// keyNo=1 时同一随机数对应 `…EB01FFFFFFFFFF34F5FA`，
+        /// 即只有 `[11]` 与 CRC 变化 —— 与纯函数构造一致。
         public static func appRandomFrame(keyNo: UInt8, random8: [UInt8]) -> [UInt8] {
             var body = [UInt8](repeating: 0xFF, count: 14)
             for i in 0..<min(8, random8.count) {
-                body[i] = random8[i]      // body[0] → frame[3]
+                body[i] = random8[i]           // body[0] → frame[3]
             }
-            // keyNo → frame[11] = body[8]
-            body[8] = keyNo
+            body[8] = keyNo                    // → frame[11]
+            // body[9..<14] 保持 0xFF → frame[12..<17)
             return plaintextFrame(op: opAppRandom, body: body)
         }
 
@@ -287,6 +365,32 @@ public final class BydKeyEngine {
             guard frame.count >= appRandomOffset + appRandomLength else { return nil }
             return Array(frame[appRandomOffset..<(appRandomOffset + appRandomLength)])
         }
+
+        /// 校验一个 `5A A5` 明文帧。
+        public static func verifyPlain(_ frame: [UInt8]) -> Bool {
+            guard frame.count == frameLength else { return false }
+            guard frame[0] == header0, frame[1] == header1 else { return false }
+            guard frame[18] == tail0, frame[19] == tail1 else { return false }
+            return CRCChecks.crc8(frame, 0, crcCoverLength) == frame[crcIndex]
+        }
+    }
+
+    // MARK: - 随机数
+
+    /// 生成 n 字节密码学随机数。
+    ///
+    /// 握手帧里的随机字段用 `SecRandomCopyBytes`；失败时退回
+    /// `SystemRandomNumberGenerator`，绝不返回全零。
+    static func randomBytes(_ n: Int) -> [UInt8] {
+        guard n > 0 else { return [] }
+        var out = [UInt8](repeating: 0, count: n)
+        #if canImport(Security)
+        let status = SecRandomCopyBytes(kSecRandomDefault, n, &out)
+        if status == errSecSuccess { return out }
+        #endif
+        var g = SystemRandomNumberGenerator()
+        for i in 0..<n { out[i] = UInt8.random(in: 0...255, using: &g) }
+        return out
     }
 
     // MARK: - 依赖
@@ -729,10 +833,7 @@ public final class BydKeyEngine {
         let storedKeyNo = store.keyNo()
         keyCandidates = Self.keyNoCandidates(storedKeyNo)
 
-        let wake = WireLayout.plaintextFrame(
-            op: WireLayout.opWake,
-            body: [UInt8](repeating: 0xFF, count: 14)
-        )
+        let wake = WireLayout.wakeFrame
         guard writeAuth(session, wake, "唤醒帧") else { return }
 
         after(Timing.wakeToAppRnd) { [weak self] in
@@ -875,10 +976,8 @@ public final class BydKeyEngine {
     ///
     /// 四步串行：唤醒 ×2 → 版本 → KA → 用户ID + 口令。
     private func startLegacyAuth(_ session: Int) {
-        let wake = WireLayout.plaintextFrame(
-            op: WireLayout.opWake,
-            body: [UInt8](repeating: 0xFF, count: 14)
-        )
+        // 唤醒帧是常数 `5A A5 D5 00 00 F5 FA`，两次发送用同一份字节。
+        let wake = WireLayout.wakeFrame
         guard writeAuth(session, wake, "唤醒①") else { return }
 
         after(Timing.secondWake) { [weak self] in
@@ -918,10 +1017,7 @@ public final class BydKeyEngine {
             }
         }
 
-        let frame = WireLayout.plaintextFrame(
-            op: WireLayout.opVersion,
-            body: [UInt8](repeating: 0xFF, count: 14)
-        )
+        let frame = WireLayout.versionFrame(random13: Self.randomBytes(13))
         _ = writeAuth(session, frame, "版本帧")
     }
 
@@ -956,10 +1052,7 @@ public final class BydKeyEngine {
             }
         }
 
-        let frame = WireLayout.plaintextFrame(
-            op: WireLayout.opKa,
-            body: [UInt8](repeating: 0xFF, count: 14)
-        )
+        let frame = WireLayout.kaFrame(random12: Self.randomBytes(12))
         _ = writeAuth(session, frame, "KA 帧")
     }
 
@@ -973,14 +1066,26 @@ public final class BydKeyEngine {
         guard authSession == session, !authDone else { return }
 
         let tag = attempt == 0 ? "" : "（上一组凭据）"
-        let uidFrame = LegacyBleFrames.userIdFrame(uid11: uid11)
+
+        // 用户ID帧：`5B B5 ‖ 16B 密文 ‖ F5 FA`，取自实测帧表。
+        //
+        // 早期这里调 `LegacyBleFrames.userIdFrame(uid11:)`，发出的是
+        // `5B B5 E1 <uid明文> FF FF FF CRC8 F5 FA` —— 明码。车机解不出来，
+        // 认证必然失败，表现为「链路已就绪但一控车就断」。
+        guard let uidFrame = LegacyBleFrames.tableFrame("uid", pwd14: pwd14) else {
+            failAuth("该钥匙的用户ID帧未采集（pwd=\(Bytes.toHex(pwd14))）")
+            return
+        }
         guard writeAuth(session, uidFrame, "用户ID帧\(tag)") else { return }
 
         after(Timing.userToPwd) { [weak self] in
             guard let self = self else { return }
             guard self.authSession == session, !self.authDone else { return }
 
-            let pwdFrame = LegacyBleFrames.pwdFrame(pwd14: pwd14)
+            guard let pwdFrame = LegacyBleFrames.tableFrame("pwd", pwd14: pwd14) else {
+                self.failAuth("该钥匙的口令帧未采集")
+                return
+            }
             guard self.writeAuth(session, pwdFrame, "口令帧\(tag)") else { return }
 
             let expect = self.authCodes.btKeyUserInfo
@@ -1161,12 +1266,32 @@ public final class BydKeyEngine {
         guard let cred = credential else { return nil }
 
         if cred.isLegacy {
-            return LegacyBleFrames.ctrlFrameCrc(
-                funcCode: funcCode,
-                arg5: seq,
-                uid11: cred.uid11,
-                pwd14: cred.pwd14
-            )
+            // 老协议控制帧：直接把实测帧发出去。
+            //
+            // 为什么能重放——三条实测事实叠加：
+            //   1) `5B B5` 帧内没有 MAC 也没有 CRC（`[2..<18)` 全是密文，
+            //      `crc8` 对不上任何位置），车机没有可校验的完整性标签；
+            //   2) 密钥是**常量**（`pwd[13]` 单比特翻转时 C1 差 0/64 位），
+            //      不随 nonce 或载荷变化；
+            //   3) 车机解密后只读 `[1..<3)` 的 LE16 功能码，一次性 nonce
+            //      落在没人读的填充区。
+            //
+            // 早期这里调 `LegacyBleFrames.ctrlFrameCrc(...)`，发的是
+            // 明码 + CRC，车机完全解不出来 —— 这就是「帧发出去了车没反应」
+            // 的真正根因。
+            guard let frame = LegacyBleFrames.ctrlFrame(funcCode: funcCode, pwd14: cred.pwd14) else {
+                // 不要把凭据不匹配伪装成网络错误：明确报出来才能定位。
+                if !LegacyBleFrames.tableMatches(pwd14: cred.pwd14) {
+                    Diag.log("[引擎] 老协议控制帧表与当前凭据不匹配（当前 pwd=\(Bytes.toHex(cred.pwd14))），需重新采帧")
+                    onCommandResult?(false, "该钥匙的控制帧未采集，需重新采样")
+                } else {
+                    Diag.log("[引擎] 老协议控制帧表未收录功能码 0x\(String(format: "%02X", funcCode))")
+                    onCommandResult?(false, "该功能（0x\(String(format: "%02X", funcCode))）未采集")
+                }
+                return nil
+            }
+            Diag.log("[引擎] 老协议控制帧 功能码=0x\(String(format: "%02X", funcCode)) 帧=\(Bytes.toHex(frame))")
+            return frame
         }
 
         guard let keys = sessionKeys, let car = carRandom, let app = appRandom else { return nil }

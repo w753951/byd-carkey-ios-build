@@ -123,7 +123,7 @@ struct QrAuthSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 VStack(alignment: .leading, spacing: 10) {
-                    legacyField("车机 MAC（如 F1:47:F1:1F:E0:AC）", $legacyMac)
+                    legacyField("车机 MAC（如 AA:BB:CC:DD:EE:FF）", $legacyMac)
                     legacyField("用户标识（11 位）", $legacyUid)
                     legacyField("密码载荷（28 位十六进制）", $legacyPwd)
                     legacyField("VIN（可空）", $legacyVin)

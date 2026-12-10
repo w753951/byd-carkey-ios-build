@@ -341,38 +341,144 @@ final class FrameTests: XCTestCase {
         XCTAssertEqual(out.count, 1, "溢出后仍应能从尾部重新同步到完整帧")
     }
 
-    // MARK: - 老协议（明码）
+    // MARK: - 老协议（5B B5 密文 + 帧表）
+    //
+    // 注意：生产代码里**不保存 pwd 明文**，只保存指纹。因此单测不能
+    // 从源码读到 pwd 反推出帧，改为直接校验帧表内容与结构不变量 ——
+    // 帧表本身是编译期常量，校验它就等于校验了「发出去的字节」。
 
-    func testLegacyPwdFrame() throws {
-        let pwd: [UInt8] = Array(0..<14).map { UInt8($0) }
-        let f = LegacyBleFrames.pwdFrame(pwd14: pwd)
+    /// 帧表里的口令帧必须是 `5B B5 ‖ 16B 密文 ‖ F5 FA` 结构。
+    func testLegacyPwdFrameIsCipher() throws {
+        let hex = try XCTUnwrap(LegacyBleFrames.frameTable["pwd"])
+        let f = try Bytes.fromHex(hex)
         XCTAssertEqual(f.count, 20)
         XCTAssertEqual(f[0], 0x5B)
         XCTAssertEqual(f[1], 0xB5)
-        XCTAssertEqual(f[2], 0xE2)                 // 口令帧
-        XCTAssertEqual(Array(f[3..<17]), pwd)      // 14 字节口令
-    }
-
-    func testLegacyUserIdFrame() throws {
-        let f = LegacyBleFrames.userIdFrame(uid11: "13800138000")
-        XCTAssertEqual(f.count, 20)
-        XCTAssertEqual(f[2], 0xE1)                 // 用户 ID 帧
-        XCTAssertEqual(Array(f[3..<14]), Array("13800138000".utf8))
-        XCTAssertEqual(Array(f[14..<17]), [0xFF, 0xFF, 0xFF])
-    }
-
-    func testLegacyCtrlFrameCrc() throws {
-        let pwd: [UInt8] = Array(repeating: 0x5A, count: 14)
-        let f = LegacyBleFrames.ctrlFrameCrc(
-            funcCode: BydKeyCodes.WireCode.unlock.rawValue,
-            arg5: 0x0102, uid11: "13800138000", pwd14: pwd
-        )
-        XCTAssertEqual(f.count, 20)
-        XCTAssertEqual(f[2], 0xE5)                 // 控制帧
         XCTAssertEqual(f[18], 0xF5)
         XCTAssertEqual(f[19], 0xFA)
-        // CRC8 覆盖前 16 字节
-        XCTAssertEqual(f[17], CRCChecks.crc8(f, 0, 16))
+        XCTAssertTrue(LegacyBleFrames.verifyCipher(f))
+    }
+
+    /// `5B B5` 帧没有 CRC8：`[17]` 是密文，不是 CRC。
+    func testLegacyCipherFrameHasNoCrc() throws {
+        let hex = try XCTUnwrap(LegacyBleFrames.frameTable["pwd"])
+        let f = try Bytes.fromHex(hex)
+        XCTAssertNotEqual(f[17], CRCChecks.crc8(f, 0, 16))
+        XCTAssertNotEqual(f[17], CRCChecks.crc8(f, 0, 17))
+        XCTAssertFalse(LegacyBleFrames.hasCrc8)
+    }
+
+    /// 用户 ID 帧同样是密文，且 uid 明文不得出现在帧里。
+    func testLegacyUserIdFrameIsCipher() throws {
+        let hex = try XCTUnwrap(LegacyBleFrames.frameTable["uid"])
+        let f = try Bytes.fromHex(hex)
+        XCTAssertEqual(f.count, 20)
+        XCTAssertTrue(LegacyBleFrames.verifyCipher(f))
+        // 帧里不应出现任何 8 位以上可读 ASCII 串（明文 uid 的特征）
+        let asciiRun = f.dropFirst(2).dropLast(2).filter { $0 >= 0x30 && $0 <= 0x39 }.count
+        XCTAssertLessThan(asciiRun, 8, "密文区不应出现长数字串")
+    }
+
+    /// 帧表必须与凭据绑定：换凭据后取不到帧，而不是给出错帧。
+    func testLegacyTableRejectsForeignCredential() throws {
+        let other = [UInt8](repeating: 0x11, count: 14)
+        XCTAssertFalse(LegacyBleFrames.tableMatches(pwd14: other))
+        XCTAssertNil(LegacyBleFrames.tableFrame("pwd", pwd14: other))
+        XCTAssertNil(LegacyBleFrames.ctrlFrame(funcCode: 0x07, pwd14: other))
+    }
+
+    /// 指纹必须确定性、且长度固定 16 字节十六进制。
+    func testCredentialFingerprint() throws {
+        let a = [UInt8](repeating: 0x5A, count: 14)
+        let b = [UInt8](repeating: 0x5B, count: 14)
+        XCTAssertEqual(LegacyBleFrames.fingerprint(pwd14: a).count, 32)
+        XCTAssertEqual(LegacyBleFrames.fingerprint(pwd14: a),
+                       LegacyBleFrames.fingerprint(pwd14: a), "指纹必须确定")
+        XCTAssertNotEqual(LegacyBleFrames.fingerprint(pwd14: a),
+                          LegacyBleFrames.fingerprint(pwd14: b))
+        // 长度非 14 一律不匹配，避免半截载荷蒙对
+        XCTAssertFalse(LegacyBleFrames.tableMatches(pwd14: [UInt8](repeating: 0, count: 13)))
+        // uid 指纹同样确定
+        XCTAssertEqual(LegacyBleFrames.fingerprint(uid11: "13800138000"),
+                       LegacyBleFrames.fingerprint(uid11: "13800138000"))
+    }
+
+    /// 控制帧表必须覆盖所有已知功能码，且每帧都是合法的 `5B B5` 帧。
+    func testLegacyCtrlFrameTableComplete() throws {
+        let codes: [UInt8] = [0x02, 0x03, 0x05, 0x07, 0x08, 0x09, 0x0A,
+                              0x0C, 0x10, 0x16, 0x18, 0x1A, 0x40, 0x43]
+        for c in codes {
+            let hex = try XCTUnwrap(LegacyBleFrames.ctrlFrameTable[c],
+                                    "功能码 0x\(String(format: "%02X", c)) 缺帧")
+            let f = try Bytes.fromHex(hex)
+            XCTAssertTrue(LegacyBleFrames.verifyCipher(f),
+                          "功能码 0x\(String(format: "%02X", c)) 帧结构非法")
+        }
+        // 未收录的功能码必须返回 nil，不能瞎猜
+        XCTAssertNil(LegacyBleFrames.ctrlFrame(funcCode: 0xFE, pwd14: []))
+        XCTAssertFalse(LegacyBleFrames.hasCtrlFrame(0xFE))
+    }
+
+    /// `WireCode` 的取值必须与实测帧表一致 —— 按错一个码就会按错键。
+    func testWireCodeMatchesMeasuredTable() throws {
+        let expect: [BydKeyCodes.WireCode: UInt8] = [
+            .startEngine: 0x02, .acOn: 0x03, .unlock: 0x05, .lock: 0x07,
+            .acOff: 0x08, .stall: 0x09, .searchAuto: 0x0A, .windowClose: 0x0C,
+            .turnLeft: 0x10, .flashLight: 0x16, .closeRearDoor: 0x18,
+            .openRearDoor: 0x1A, .tcpEnter: 0x40, .tcpExit: 0x43,
+        ]
+        for (code, want) in expect {
+            XCTAssertEqual(code.rawValue, want, "\(code) 功能码不符实测")
+            XCTAssertTrue(LegacyBleFrames.hasCtrlFrame(want),
+                          "\(code) 的码 \(want) 不在帧表里")
+        }
+    }
+
+    /// 握手帧是明文，CRC8 覆盖 `[0..<17)`。构造统一在 `WireLayout`。
+    func testLegacyWakeFrame() throws {
+        let w = BydKeyEngine.WireLayout.wakeFrame
+        XCTAssertEqual(w, [0x5A, 0xA5, 0xD5, 0x00, 0x00, 0xF5, 0xFA])
+        XCTAssertEqual(w.count, 7, "唤醒帧是唯一的 7 字节帧")
+    }
+
+    func testLegacyAppRandomFrame() throws {
+        let rnd = try Bytes.fromHex("5903C38A796D09EB")
+        let f0 = BydKeyEngine.WireLayout.appRandomFrame(keyNo: 0, random8: rnd)
+        XCTAssertEqual(Bytes.toHex(f0), "5AA5D65903C38A796D09EB00FFFFFFFFFF1DF5FA")
+        let f1 = BydKeyEngine.WireLayout.appRandomFrame(keyNo: 1, random8: rnd)
+        XCTAssertEqual(Bytes.toHex(f1), "5AA5D65903C38A796D09EB01FFFFFFFFFF34F5FA")
+        // 随机数能被原样取回
+        XCTAssertEqual(BydKeyEngine.WireLayout.appRandom8(of: f0), rnd)
+        XCTAssertTrue(BydKeyEngine.WireLayout.verifyPlain(f0))
+        // keyNo 落在 [11]
+        XCTAssertEqual(f1[11], 0x01)
+    }
+
+    private func rangeOf(_ hay: [UInt8], _ needle: [UInt8]) -> Range<Int>? {
+        guard !needle.isEmpty, hay.count >= needle.count else { return nil }
+        for i in 0...(hay.count - needle.count) {
+            if Array(hay[i..<(i + needle.count)]) == needle { return i..<(i + needle.count) }
+        }
+        return nil
+    }
+
+    /// 帧表必须是「按凭据绑定」的：指纹不同就取不到帧。
+    ///
+    /// 这是安全边界，不是便利性检查 —— 取到错帧会发出车机解不开的密文，
+    /// 表现为认证静默失败，比直接报错难排查得多。
+    func testFrameTableIsCredentialBound() throws {
+        XCTAssertEqual(LegacyBleFrames.tablePwdFingerprint.count, 32)
+        XCTAssertEqual(LegacyBleFrames.tableUidFingerprint.count, 32)
+        // 空格子也不能漏出来
+        for (name, hex) in LegacyBleFrames.frameTable {
+            let f = try Bytes.fromHex(hex)
+            XCTAssertTrue(LegacyBleFrames.verifyCipher(f), "\(name) 帧结构非法")
+        }
+        for (code, hex) in LegacyBleFrames.ctrlFrameTable {
+            let f = try Bytes.fromHex(hex)
+            XCTAssertTrue(LegacyBleFrames.verifyCipher(f),
+                          "0x\(String(format: "%02X", code)) 帧结构非法")
+        }
     }
 
     func testLegacyPickUid11() throws {

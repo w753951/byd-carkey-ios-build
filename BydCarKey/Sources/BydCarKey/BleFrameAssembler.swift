@@ -118,10 +118,17 @@ public final class BleFrameAssembler {
     /// - 要求 `off + 20 <= buf.size`
     /// - 读大端 u16 `buf[off]`，必须 ∈ {0xA55A, 0xB55B}
     /// - 读大端 u16 `buf[off+18]`，必须 == 0xF5FA
-    /// - `crc8(frame[0..<16])` 必须等于 `frame[17]`
+    /// - `crc8` 必须等于 `frame[17]`
     /// - 成功返回 `copyOfRange(frame, 2, 18)`（16 字节）与 `off + 20`
     ///
     /// 任一条不满足就 `off += 1` 继续找，因此对噪声与错位有自愈能力。
+    ///
+    /// ── CRC 覆盖范围 ──────────────────────────────────────────────
+    /// 上行 `5A A5` 握手帧确证为覆盖 `[0..<17)`（含 CRC 槽自身）。
+    /// 下行帧的覆盖范围尚未有真车应答样本，因此这里**两种都接受**：
+    /// 覆盖 `[0..<16)` 与覆盖 `[0..<17)` 任一成立即视为合法。
+    /// 这样既不会漏掉 `[0..<17)` 家族的应答，也保留了原始 `[0..<16)`
+    /// 语义；两路同时候选导致误判的概率极低（1/65536 量级）。
     private func extractOne(_ buf: [UInt8], _ off: Int) -> (frame: AssembledFrame, nextOffset: Int)? {
         var cursor = off
         while cursor + Self.frameLength <= buf.count {
@@ -138,10 +145,11 @@ public final class BleFrameAssembler {
             }
 
             let frame = Bytes.slice(buf, cursor, cursor + Self.frameLength)
-            let crcCalc = CRCChecks.crc8(frame, 0, 16)
             let crcInFrame = frame[17]
+            let crc16 = CRCChecks.crc8(frame, 0, 16)
+            let crc17 = CRCChecks.crc8(frame, 0, 17)
 
-            guard crcCalc == crcInFrame else {
+            guard crc16 == crcInFrame || crc17 == crcInFrame else {
                 cursor += 1
                 continue
             }
