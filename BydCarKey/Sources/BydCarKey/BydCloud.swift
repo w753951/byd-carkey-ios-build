@@ -48,7 +48,11 @@ import BydCarKeyCrypto
 // MARK: - 配置
 
 /// 云端配置。字段名与原 App 的 BydConfig 对齐。
-public struct BydCloudConfig: Equatable {
+///
+/// 注意：这里**不能**声明 Equatable。`outModelTypes` 是 `Any`（要装 NSNull
+/// 才能让 JSONSerialization 输出字面 null），而 `Any` 无法合成 `==`。
+/// 目前没有任何调用点比较两个 config，去掉协议没有副作用。
+public struct BydCloudConfig {
 
     /// 超级 App 服务端。
     public var baseUrl: String = "https://dilinksuperappserver-cn.byd.auto"
