@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   build:
-    name: macos-15 / Xcode 16.4
+    name: macos-15 / Xcode 16.2
     runs-on: macos-15
     timeout-minutes: 30
 
@@ -38,18 +38,8 @@ jobs:
       - name: 选择 Xcode
         run: |
           set -euo pipefail
-          # 镜像会随 GitHub 升级（实测 2026-12 已是 16.4）。
-          # 不要硬绑某一个版本号，按可用性依次尝试，最后用默认 Xcode.app。
-          for v in 16.4 16.3 16.2 16.1 16.0; do
-            if [ -d "/Applications/Xcode_$v.app" ]; then
-              echo "使用 Xcode_$v.app"
-              sudo xcode-select -s "/Applications/Xcode_$v.app"
-              break
-            fi
-          done
-          if ! xcodebuild -version >/dev/null 2>&1; then
-            sudo xcode-select -s "/Applications/Xcode.app"
-          fi
+          sudo xcode-select -s "/Applications/Xcode_16.2.app" || \
+          sudo xcode-select -s "/Applications/Xcode.app"
           xcodebuild -version
           swift --version
 

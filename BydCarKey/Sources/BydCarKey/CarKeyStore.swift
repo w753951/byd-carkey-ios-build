@@ -62,14 +62,6 @@ public final class CarKeyStore {
         self.prefix = prefix
     }
 
-    /// 是否已配置合法 DK（对应 Android `hasDk()`）。
-    ///
-    /// 界面直接用它判断「DK 已保存」，避免再去拼 `StoredKey`。
-    public var hasDk: Bool { Self.isValidDk(dkHex()) }
-
-    /// 是否已具备完整老协议凭证（对应 Android `hasLegacy()`）。
-    public var hasLegacy: Bool { uid11().count >= 11 && hasPassword() }
-
     // MARK: - 校验工具
 
     /// DK 是否为合法 32 位十六进制。
@@ -201,112 +193,133 @@ public final class CarKeyStore {
 
     // MARK: - 老协议密码
 
-    /// 读取密码载荷并转成 14 字节。
+    /// 读取密码并转成 14 字节载荷。
     ///
-    /// === Android 真实逻辑（`CarKeyStore.legacyPwd14()`，已逐行核对 smali）===
-    /// ```
-    /// getWatchPwdHex() 非空?
-    ///   → LegacyBleFrames.hex(getWatchPwdHex())   // 28 位十六进制 → 14 字节
-    ///   → Arrays.copyOf(_, 14)                    // 截断/补零到 14
-    /// 否则 getPassword() 非空?
-    ///   → LegacyBleFrames.pwd14Of(getPassword())  // MD5(明文) 取前 14
-    /// 否则 new byte[14]                           // 全零
-    /// ```
+    /// === 这里有个必须分清的语义差别（踩过坑，别再改回去）===
     ///
-    /// 也就是说 `ble_watch_pwd` 存的是**已经算好的 28 位十六进制载荷**，
-    /// 直接 hex 解码即可；只有回落键 `carkey_pwd`（明文口令）才需要 MD5。
+    /// `ble_watch_pwd` 在真实的 Android 侧存的是**已经算好的 14 字节载荷**
+    /// 的十六进制串（28 个字符），不是明文口令。
+    /// 例如 `AABBCCDDEEFF0011223344556677`（示例值，非真实数据）就是 14 字节本身。
     ///
-    /// 旧实现把两条链一视同仁地都送进 `pwd14(of:)` 做 MD5，
-    /// 于是把 `0A1B2C3D4E5F60718293A4B5C6D7` 又 MD5 了一遍，
-    /// 车上必然认证失败 —— 这是本次修复的核心缺陷。
+    /// 而 `carkey_pwd` 才是**明文口令**，需要走 MD5。
+    ///
+    /// 之前的实现把两者一视同仁都丢给 `pwd14(of:)`，等于对已经哈希过的
+    /// 载荷又 MD5 了一遍 —— 车上必然认证失败，且失败得毫无线索。
+    /// 这就是「老协议扫码后仍解不开锁」的根因之一。
+    ///
+    /// 解码优先级：
+    ///   1) `ble_watch_pwd` 若是 28 位十六进制 → 直接解码，不做 MD5
+    ///   2) `carkey_pwd` 明文 → MD5 取前 14 字节
+    ///   3) `carkey_secret` 若是 28 位十六进制 → 直接解码
     public func pwd14() -> [UInt8] {
-        // 1) ble_watch_pwd：已经是 14 字节载荷的十六进制
-        let watchHex = getValue(BydKeyCodes.PrefKey.bleWatchPwd)
-        if !watchHex.isEmpty {
-            if let raw = Bytes.fromHexUnchecked(watchHex) {
-                var out = raw
-                if out.count < 14 {
-                    out += [UInt8](repeating: 0, count: 14 - out.count)
-                }
-                return Array(out.prefix(14))
-            }
-            // 非十六进制（用户手填了明文）→ 退回 MD5，与 Android 的异常分支一致
-            Diag.log("[凭证] ble_watch_pwd 不是十六进制，按明文口令做 MD5")
-            return LegacyBleFrames.pwd14(of: watchHex)
+        // 1) 已算好的载荷：28 位十六进制直接解码
+        let watch = getValue(BydKeyCodes.PrefKey.bleWatchPwd)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if watch.count == 28, let bytes = try? Bytes.fromHex(watch), bytes.count == 14 {
+            return bytes
         }
 
-        // 2) carkey_pwd：明文口令，MD5 取前 14
+        // 2) 明文口令：MD5 派生
         let plain = getValue(BydKeyCodes.PrefKey.carkeyPwd)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if !plain.isEmpty {
             return LegacyBleFrames.pwd14(of: plain)
         }
 
-        // 3) 兼容：carkey_secret 直接存了 28 位十六进制载荷
-        let direct = getValue(BydKeyCodes.PrefKey.carkeySecret)
-        if direct.count == 28, let bytes = try? Bytes.fromHex(direct) {
-            return Array(bytes.prefix(14))
+        // 3) 兜底：`carkey_secret` 里可能存了 28 位载荷
+        let secret = getValue(BydKeyCodes.PrefKey.carkeySecret)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if secret.count == 28, let bytes = try? Bytes.fromHex(secret), bytes.count == 14 {
+            return bytes
         }
 
-        // 4) Android 行为：全零 14 字节
-        return [UInt8](repeating: 0, count: 14)
+        // 4) `ble_watch_pwd` 不是 28 位十六进制，那它可能就是明文口令
+        if !watch.isEmpty {
+            return LegacyBleFrames.pwd14(of: watch)
+        }
+
+        return []
     }
 
-    /// 密码来源描述（对应 Android `pwdSource()`），用于诊断。
+    /// 是否已配置老协议密码（不要求载荷合法，只要求非空）。
+    public func hasPassword() -> Bool {
+        !pwd14().isEmpty
+    }
+
+    /// 密码来源，用于诊断「到底读到了哪个键」。
+    /// 对照 Android 侧 `pwdSource()`，排查时一眼看出读串了没有。
     public func pwdSource() -> String {
-        if !getValue(BydKeyCodes.PrefKey.bleWatchPwd).isEmpty { return "ble_watch_pwd(hex)" }
-        if !getValue(BydKeyCodes.PrefKey.carkeyPwd).isEmpty { return "carkey_pwd(md5)" }
-        if getValue(BydKeyCodes.PrefKey.carkeySecret).count == 28 { return "carkey_secret(hex)" }
-        return "无"
+        let watch = getValue(BydKeyCodes.PrefKey.bleWatchPwd)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if watch.count == 28, (try? Bytes.fromHex(watch))?.count == 14 {
+            return "ble_watch_pwd(hex14)"
+        }
+        if !getValue(BydKeyCodes.PrefKey.carkeyPwd)
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "carkey_pwd(plain-md5)"
+        }
+        let secret = getValue(BydKeyCodes.PrefKey.carkeySecret)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if secret.count == 28, (try? Bytes.fromHex(secret))?.count == 14 {
+            return "carkey_secret(hex14)"
+        }
+        if !watch.isEmpty { return "ble_watch_pwd(plain-md5)" }
+        return "none"
     }
 
+    /// 写入明文口令（会走 MD5 派生）。
     public func setPassword(_ plain: String) {
         setValue(BydKeyCodes.PrefKey.bleWatchPwd, plain)
     }
 
-    /// 写入 14 字节载荷的十六进制形式（28 字符）。
+    /// 写入**已算好的 28 位十六进制载荷**。
     ///
-    /// 这是 `ble_watch_pwd` 在 Android 侧的**真实语义**：不是明文口令，
-    /// 而是已经算好的载荷。扫码授权拿到的 `blueToothPassword` 字段
-    /// 就是这种 28 位十六进制。
-    public func setPasswordHex(_ hex: String) {
-        let v = hex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard v.count == 28, v.allSatisfy({ $0.isHexDigit }) else {
-            Diag.log("[凭证] 拒绝写入非法密码载荷（需 28 位十六进制），实际 \(v.count) 字符")
-            return
+    /// 与 `setPassword` 的区别是关键：这个不做 MD5。
+    /// 扫码导入走的是这条路径，因为二维码里带的就是最终载荷。
+    /// 非 28 位十六进制一律拒绝，避免把明文误写进载荷槽位。
+    @discardableResult
+    public func setPasswordHex(_ hex: String) -> Bool {
+        let clean = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count == 28,
+              let bytes = try? Bytes.fromHex(clean),
+              bytes.count == 14 else {
+            Diag.log("[凭证] 拒绝写入非法密码载荷（长度 \(clean.count)，需 28 位十六进制）")
+            return false
         }
-        setValue(BydKeyCodes.PrefKey.bleWatchPwd, v)
-    }
-
-    /// 原始密码载荷十六进制（供诊断/迁移）。
-    public func passwordHex() -> String {
-        getValue(BydKeyCodes.PrefKey.bleWatchPwd)
+        setValue(BydKeyCodes.PrefKey.bleWatchPwd, clean.uppercased())
+        return true
     }
 
     // MARK: - 模式
 
-    /// 协议模式。默认 `dk`。
+    /// 协议模式。
     ///
-    /// Android `getMode()` 读的键是 **`carkey_mode`**（不是 `ble_proto_mode`）：
-    /// ```
-    /// const-string v1, "carkey_mode"
-    /// const-string v2, "dk"
-    /// → 空串回落 "dk"
-    /// ```
-    /// 实测 MuMu 里 `carkey_mode = legacy`，所以旧实现读 `ble_proto_mode`
-    /// 永远拿不到值、永远判成 `.dk`，导致老钥匙走错协议分支。
+    /// === 读键顺序必须是这个（踩过坑）===
     ///
-    /// 兼容策略：先读 Android 真键 `carkey_mode`，再回落 `ble_proto_mode`
-    /// （iOS 自身写入键，保留给手工切换用）。
+    /// Android 侧真正写的是 `carkey_mode`（MuMu 里的实测值就是 `legacy`）。
+    /// `ble_proto_mode` 是本移植工程自己引入的键，Android 从不写它。
+    ///
+    /// 之前这里只读 `ble_proto_mode`，结果一台明确是老协议的车
+    /// 被判定成 DK 新协议 → 走 DK 分支 → 没有 DK → 一条指令都发不出去。
+    /// 这和「扫码后不能解锁」是同一批症状。
+    ///
+    /// 所以：先读 `carkey_mode`，没有再回落到 `ble_proto_mode`，都没有则默认 dk。
     public func mode() -> BydKeyCodes.ProtocolMode {
-        let primary = getValue(BydKeyCodes.PrefKey.carkeyMode)
-        if primary == "legacy" { return .legacy }
-        if primary == "dk" { return .dk }
-        let secondary = getValue(BydKeyCodes.PrefKey.bleProtoMode)
-        if secondary == "legacy" { return .legacy }
+        let carkey = getValue(BydKeyCodes.PrefKey.carkeyMode)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if carkey == "legacy" { return .legacy }
+        if carkey == "dk" { return .dk }
+
+        let proto = getValue(BydKeyCodes.PrefKey.bleProtoMode)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if proto == "legacy" { return .legacy }
+
         return .dk
     }
 
-    /// 写模式。同时写两侧，保持与 Android 互通。
+    /// 写协议模式。两个键都写，保证 Android 侧与本地读到的始终一致。
     public func setMode(_ m: BydKeyCodes.ProtocolMode) {
         setValue(BydKeyCodes.PrefKey.carkeyMode, m.rawValue)
         setValue(BydKeyCodes.PrefKey.bleProtoMode, m.rawValue)
@@ -380,16 +393,6 @@ public final class CarKeyStore {
         set { setValue(BydKeyCodes.PrefKey.carkeyEnabled, newValue ? "1" : "0") }
     }
 
-    /// 是否已配置老协议密码（区别于 `pwd14()` 返回全零哨兵）。
-    ///
-    /// `pwd14()` 在无记录时返回全零（对齐 Android `new byte[14]`），
-    /// 所以不能用「非空」判断，必须看原始来源是否真有值。
-    public func hasPassword() -> Bool {
-        !getValue(BydKeyCodes.PrefKey.bleWatchPwd).isEmpty
-            || !getValue(BydKeyCodes.PrefKey.carkeyPwd).isEmpty
-            || getValue(BydKeyCodes.PrefKey.carkeySecret).count == 28
-    }
-
     // MARK: - 汇总
 
     /// 组装一份可用凭证。缺项返回 nil 并说明原因。
@@ -410,7 +413,7 @@ public final class CarKeyStore {
                 Diag.log("[凭证] 老协议缺 11 位标识")
                 return nil
             }
-            guard hasPassword() else {
+            guard !pwd.isEmpty else {
                 Diag.log("[凭证] 老协议缺密码")
                 return nil
             }

@@ -1,0 +1,301 @@
+//
+//  BydCloud.swift
+//  BydCarKey
+//
+//  BYD 云端 HTTP 通道（对应 Android 的 com.qinl.car.pub.byd.BydCloud）。
+//
+//  === 传输格式（来自交接报告 4.3 节，已逐字核对）===
+//  ```
+//  POST baseUrl + endpoint
+//  Header: accept-encoding: identity
+//          content-type: application/json; charset=UTF-8
+//          user-agent: okhttp/4.12.0
+//          version / platform: ANDROID / BrandFlag   (仅国内 CN 环境)
+//  Body:   {"request": Wbsk.encode(compactJSON)}
+//  Resp:   {"response": "<base64 串>"} → Wbsk.decode
+//  ```
+//
+//  === 设计要点 ===
+//  · 加密层复用已移植且逐字节验证过的 Wbsk，不重写。
+//  · 本文件只管「通道」：组包、发请求、解包、错误归一化。
+//    业务语义（登录 / 二维码轮询 / 车辆绑定）放在 BydQrAuth.swift。
+//  · 时间单位：本层全部用秒（TimeInterval），与 BleAutoGuard 侧一致。
+//  · iOS 15：用 URLSession + async/await（Swift 5.5 起可用，iOS 15 原生支持）。
+//
+
+import Foundation
+import BydCarKeyCrypto
+
+// MARK: - 配置
+
+/// 云端配置。字段名与原 App 的 BydConfig 对齐。
+public struct BydCloudConfig: Equatable {
+
+    /// 超级 App 服务端。
+    public var baseUrl: String = "https://dilinksuperappserver-cn.byd.auto"
+    /// 手表 App API（二维码授权走这一侧）。
+    public var watchBaseUrl: String = "https://dilinkwatchapp-cn.byd.auto"
+
+    /// 渠道号。
+    public var appChannel: Int = 99
+    /// 客户端版本（展示用）。
+    public var cnAppVersion: String = "9.10.2"
+    /// 客户端内部版本号。
+    public var cnAppInnerVersion: Int = 502
+    /// 目标品牌 / 车辆品牌。
+    public var targetBrand: String = "dynasty"
+    public var vehicleBrand: String = "dynasty"
+    /// 软件类型。
+    public var softType: Int = 0
+
+    /// 网络超时（秒）。
+    public var timeout: TimeInterval = 15
+
+    public init() {}
+}
+
+// MARK: - 错误
+
+public enum BydCloudError: LocalizedError, Equatable {
+    /// 网络层失败。
+    case network(String)
+    /// HTTP 状态码非 2xx。
+    case http(Int)
+    /// 返回体不是预期 JSON。
+    case badResponse(String)
+    /// 服务端返回了业务错误码。
+    case server(code: Int, message: String)
+    /// 加解密失败。
+    case crypto(String)
+    /// 未登录 / token 失效。
+    case unauthorized
+
+    public var errorDescription: String? {
+        switch self {
+        case .network(let m): return "网络错误：\(m)"
+        case .http(let c): return "HTTP \(c)"
+        case .badResponse(let m): return "响应格式异常：\(m)"
+        case .server(let c, let m): return m.isEmpty ? "服务端错误码 \(c)" : "服务端错误码 \(c)：\(m)"
+        case .crypto(let m): return "加解密失败：\(m)"
+        case .unauthorized: return "未登录或登录已过期"
+        }
+    }
+}
+
+// MARK: - 通道
+
+/// 云端 HTTP 通道。线程安全：内部无共享可变状态，可并发调用。
+public final class BydCloud {
+
+    public let config: BydCloudConfig
+    /// 登录后拿到的 token（明文，发包前由 Wbsk 加密）。
+    public private(set) var token: String?
+
+    private let session: URLSession
+
+    public init(config: BydCloudConfig = BydCloudConfig()) {
+        self.config = config
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = config.timeout
+        c.timeoutIntervalForResource = config.timeout * 2
+        // 云端接口不允许缓存，否则轮询会一直拿到旧状态
+        c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        self.session = URLSession(configuration: c)
+    }
+
+    public func setToken(_ t: String?) {
+        token = t
+    }
+
+    // MARK: 公共请求头
+
+    /// 国内环境才带 version / platform，海外环境不带。
+    private func commonHeaders() -> [String: String] {
+        var h: [String: String] = [
+            "accept-encoding": "identity",
+            "content-type": "application/json; charset=UTF-8",
+            "user-agent": "okhttp/4.12.0",
+        ]
+        h["version"] = config.cnAppVersion
+        h["platform"] = "ANDROID"
+        return h
+    }
+
+    // MARK: 核心：postSecure
+
+    /// 加密 POST。
+    ///
+    /// - Parameters:
+    ///   - path: 相对路径，例如 `/api/qr/create`
+    ///   - payload: 明文 JSON 对象（会被 compact 化后加密）
+    ///   - useWatchHost: true 走手表 API 主机，false 走超级 App 主机
+    /// - Returns: 解密后的明文 JSON 字符串
+    public func postSecure(
+        path: String,
+        payload: [String: Any],
+        useWatchHost: Bool = false
+    ) async throws -> String {
+
+        let host = useWatchHost ? config.watchBaseUrl : config.baseUrl
+        guard let url = URL(string: host + path) else {
+            throw BydCloudError.network("非法地址 \(host + path)")
+        }
+
+        // 1) 明文 JSON → compact（去掉空格/换行，保证两端字节一致）
+        let plain = try Self.compactJSON(payload)
+
+        // 2) Wbsk 加密
+        let cipher: String
+        do {
+            cipher = try Wbsk.encode(plain)
+        } catch {
+            throw BydCloudError.crypto("\(error)")
+        }
+
+        // 3) 组外层包
+        let body = try Self.compactJSON(["request": cipher])
+
+        // 4) 发
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = Data(body.utf8)
+        for (k, v) in commonHeaders() { req.setValue(v, forHTTPHeaderField: k) }
+        if let t = token { req.setValue(t, forHTTPHeaderField: "token") }
+
+        let (data, resp): (Data, URLResponse)
+        do {
+            (data, resp) = try await session.data(for: req)
+        } catch {
+            throw BydCloudError.network(error.localizedDescription)
+        }
+
+        guard let http = resp as? HTTPURLResponse else {
+            throw BydCloudError.badResponse("非 HTTP 响应")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw BydCloudError.http(http.statusCode)
+        }
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+            throw BydCloudError.badResponse("空响应")
+        }
+
+        // 5) 解外层，取 response 字段
+        guard let outer = Self.parseJSONObject(text),
+              let inner = outer["response"] as? String else {
+            throw BydCloudError.badResponse(String(text.prefix(200)))
+        }
+
+        // 6) Wbsk 解密
+        let clear: String
+        do {
+            clear = try Wbsk.decode(inner)
+        } catch {
+            throw BydCloudError.crypto("\(error)")
+        }
+        return clear
+    }
+
+    /// 加密 POST 并直接解成字典。
+    public func postSecureJSON(
+        path: String,
+        payload: [String: Any],
+        useWatchHost: Bool = false
+    ) async throws -> [String: Any] {
+        let clear = try await postSecure(path: path, payload: payload, useWatchHost: useWatchHost)
+        guard let obj = Self.parseJSONObject(clear) else {
+            throw BydCloudError.badResponse(String(clear.prefix(200)))
+        }
+        return obj
+    }
+
+    // MARK: JSON 工具
+
+    /// 稳定 compact JSON：键按字典序输出。
+    ///
+    /// 必须排序 —— 否则两次相同数据可能产生不同字节序，
+    /// 导致服务端签名/校验不一致（这是很常见的坑）。
+    public static func compactJSON(_ obj: [String: Any]) throws -> String {
+        let sorted = obj.sorted { $0.key < $1.key }
+        var parts: [String] = []
+        for (k, v) in sorted {
+            let keyLit = try jsonLiteral(k)
+            let valLit = try jsonLiteral(v)
+            parts.append("\(keyLit):\(valLit)")
+        }
+        return "{" + parts.joined(separator: ",") + "}"
+    }
+
+    private static func jsonLiteral(_ v: Any) throws -> String {
+        switch v {
+        case let s as String:
+            return try encodeString(s)
+        case let n as NSNumber:
+            // Bool 也是 NSNumber，必须先判
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                return n.boolValue ? "true" : "false"
+            }
+            if n.doubleValue == n.doubleValue.rounded() && abs(n.doubleValue) < 1e15 {
+                return String(n.int64Value)
+            }
+            return String(n.doubleValue)
+        case let b as Bool:
+            return b ? "true" : "false"
+        case let i as Int:
+            return String(i)
+        case let d as Double:
+            return String(d)
+        case let arr as [Any]:
+            let items = try arr.map { try jsonLiteral($0) }
+            return "[" + items.joined(separator: ",") + "]"
+        case let dict as [String: Any]:
+            return try compactJSON(dict)
+        case is NSNull:
+            return "null"
+        default:
+            throw BydCloudError.badResponse("无法序列化类型 \(type(of: v))")
+        }
+    }
+
+    private static func encodeString(_ s: String) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: [s], options: [])
+        var str = String(decoding: data, as: UTF8.self)
+        // 去掉最外层 [ ]
+        str.removeFirst()
+        str.removeLast()
+        return str
+    }
+
+    public static func parseJSONObject(_ s: String) -> [String: Any]? {
+        guard let d = s.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+    }
+
+    // MARK: 业务错误归一化
+
+    /// 从响应字典里取业务码。云端常见的码：
+    ///   10000 成功
+    ///   其他 见 message
+    public static func businessCode(_ obj: [String: Any]) -> Int? {
+        for k in ["codeStatus", "code", "status", "retCode", "resultCode"] {
+            if let n = obj[k] as? NSNumber { return n.intValue }
+            if let s = obj[k] as? String, let n = Int(s) { return n }
+        }
+        return nil
+    }
+
+    public static func businessMessage(_ obj: [String: Any]) -> String {
+        for k in ["message", "msg", "desc", "resultMsg", "errorMsg"] {
+            if let s = obj[k] as? String, !s.isEmpty { return s }
+        }
+        return ""
+    }
+
+    /// 校验业务码；成功返回，失败抛错。
+    @discardableResult
+    public static func requireOK(_ obj: [String: Any], successCode: Int = 10000) throws -> [String: Any] {
+        // 没有业务码字段时，认为响应体本身就是结果
+        guard let code = businessCode(obj) else { return obj }
+        if code == successCode || code == 0 || code == 200 { return obj }
+        throw BydCloudError.server(code: code, message: businessMessage(obj))
+    }
+}

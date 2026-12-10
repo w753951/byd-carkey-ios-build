@@ -1,25 +1,29 @@
 name: iOS IPA
 
 # ============================================================================
-# 目标：在 GitHub 托管的 macOS runner 上真实编译出可安装到 iOS 15 的 IPA。
+# 目标设备硬约束（不可妥协）：
+#   iPhone / iOS 15 / XinaA15 越狱 + TrollStore（巨魔）/ 未签名 IPA 直接安装
+#   → 部署目标死锁 15.0，只出 arm64，不开 bitcode，不做真机签名
 #
-# 【三个镜像的实测结论（2026-12-10，probe run 48444051193，不是猜测）】
-#   macos-13  → 永久 queued，runner_id 恒为 0。该镜像已退役，永远拿不到机器。
-#               它会一直占着矩阵直到 timeout-minutes 到点，把整个 run 拖死。
-#   macos-14  → 立刻 cancelled，runner_id=0。
-#               annotation: "The configuration 'macos-14-arm64-us-xl' is not supported"。
-#   macos-15  → success，runner_id 1000001345，Xcode 16.4，iphoneos SDK 18.5。
+# 【2026-12-09 修正：之前一直卡住的三个真实原因】
+#   1) macos-13 已被 GitHub 下线。私有仓库当前可用的 macOS 标签只有
+#      macos-15 / macos-15-intel / macos-26 / macos-26-intel。
+#      matrix 里的 macos-13 那一路永远拿不到机器 —— 这才是
+#      "runner_id=0 / 一直 queued" 的真正原因，不是额度问题。
+#   2) macos-15 能拿到机器（实测 runner_id 1000001300），但预装 Xcode 16.2
+#      的 iOS *platform* 元数据缺失，archive 的 destination 解析直接失败：
+#        "Any iOS Device, error: iOS 18.2 is not installed"
+#      注意 iPhoneOS18.2.sdk 是存在的，缺的只是 platform 描述。
+#   3) 原来用 `timeout 1500 xcodebuild -downloadPlatform iOS` 补装，
+#      但 macOS 上根本没有 `timeout` 命令（那是 GNU coreutils），
+#      于是该步在第 4 行就 command not found，补装从未真正执行；
+#      又因为挂了 continue-on-error，日志只剩 "(downloadPlatform 返回非零)"。
 #
-# 所以矩阵只留 macos-15 一条路，且不需要 downloadPlatform ——
-# 16.4 镜像自带 iphoneos18.5 SDK（探针实测 `xcrun --sdk iphoneos --show-sdk-version` = 18.5）。
-# 之前的 `error:iOS 18.2 is not installed` 是 Xcode 16.2 镜像的问题，16.4 上不复现。
-#
-# 【历史坑，留在注释里避免重犯】
-#   - 私有仓库的 macOS runner 要计费，账户付款不过时 job 直接不派发
-#     （annotation: "recent account payments have failed"）。本仓库是 public，不计量。
-#   - macOS runner 没有 GNU timeout，用后台 PID + 轮询实现超时。
-#   - archive 这个 action 强制要求能解析出设备 destination；即使
-#     generic/platform=iOS 也可能被拒。兜底走 `build -sdk iphoneos`。
+# 【本版三级兜底，任一成功即出包】
+#   A. 补装 iOS platform → xcodebuild archive（scheme + generic/platform=iOS）
+#   B. 绕开 archive：xcodebuild *build* + -sdk iphoneos + SYMROOT
+#      （关键：build 动作不像 archive/test 那样强制解析 destination）
+#   C. 完全绕开 Xcode 工程：swiftc 直接按模块裸编，手工拼 .app + 内置 Info.plist
 # ============================================================================
 
 on:
@@ -28,22 +32,21 @@ on:
     branches: [ main, master ]
 
 concurrency:
-  group: ios-ipa-${{ github.ref }}-${{ github.event_name }}
+  group: ios-ipa-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: ${{ matrix.tag }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            xcode: "16.4"
-            tag: macos15-xcode16.4
-            dlplatform: "no"
+    name: ipa-ios15
+    # 只用 macos-15（实测能分配机器）。macos-13 已下线，macos-14 在本账户
+    # 被解析成不支持的 arm64-us-xl 规格，两者都会永久排队。
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    # 注意：不要在 jobs.<id>.env 里引用 ${{ runner.temp }}。
+    # `runner` 上下文在 job 级 env 中不可用，GitHub 会直接拒收整个 workflow：
+    #   "Unrecognized named-value: 'runner'"（Line 47/48/49）
+    # 路径统一在各 step 的 run 脚本里用真实环境变量 $RUNNER_TEMP 拼。
 
     steps:
       - name: 检出代码
@@ -52,83 +55,37 @@ jobs:
       - name: 选择 Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          # 不要写死小版本号：镜像会随 GitHub 滚动升级
-          # （实测 2026-12 的 macos-15 已从 16.2 升到 16.4，写死 16.2 会直接找不到）。
-          # latest-stable 会选镜像里最新的正式版 Xcode。
-          xcode-version: latest-stable
+          xcode-version: "16.2"
 
       - name: 环境自检
         run: |
-          set -euo pipefail
-          echo "runner os: ${{ matrix.os }}"
+          set -uo pipefail
+          echo "runner: ${{ runner.os }} / ${{ runner.arch }}"
           xcodebuild -version
+          swift --version || true
           DEV="$(xcode-select -p)"
           echo "--- xcode-select ---"; echo "$DEV"
           echo "--- iphoneos SDK ---"
           xcrun --sdk iphoneos --show-sdk-path || true
           xcrun --sdk iphoneos --show-sdk-version || true
-          echo "--- iPhoneOS.platform 下的 SDK ---"
-          ls "$DEV/Platforms/iPhoneOS.platform/Developer/SDKs" 2>/dev/null || echo "(无)"
-          echo "--- iOS platform 运行时 ---"
-          ls "$DEV/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes" 2>/dev/null \
-            || echo "(无 simulator runtime)"
+          echo "--- 命令可用性（macOS 上没有 GNU 的 timeout）---"
+          for c in timeout gtimeout zip swift swiftc xcodegen lipo codesign; do
+            printf '%-10s ' "$c"
+            command -v "$c" || echo "(缺失)"
+          done
 
-      # 仅 B 路需要：补装 iOS platform，修掉 "iOS 18.2 is not installed"
-      - name: 补装 iOS platform（仅 macos-15 路）
-        if: matrix.dlplatform == 'yes'
+      # A 路前置：补装缺失的 iOS platform。
+      # 绝不使用 GNU `timeout`（macOS 无此命令，会让整步静默失效）。
+      - name: 补装 iOS platform（A 路前置，失败不影响 B/C）
         continue-on-error: true
         run: |
           set -o pipefail
-          DEV0="$(xcode-select -p)"
-          echo "--- 装前现状 ---"
-          ls "$DEV0/Platforms/iPhoneOS.platform/Developer/SDKs" 2>/dev/null || echo "(无 SDK)"
-
-          # 关键前置：Xcode 首次使用时必须先 runFirstLaunch，
-          # 否则 CoreSimulator 服务未起来，downloadPlatform 会直接报
-          #   "Finding content...Unable to connect to simulator."
-          # 之前 continue-on-error 把这次失败掩盖成了 success。
-          # 注意：16.4 镜像自带 iphoneos SDK，本步只是保险，不是必需。
-          echo "--- 预热 first launch ---"
-          sudo xcodebuild -runFirstLaunch > /tmp/firstlaunch.log 2>&1 \
-            || echo "(runFirstLaunch 返回非零，继续)"
-          tail -5 /tmp/firstlaunch.log || true
-          sudo xcrun simctl list runtimes > /tmp/simruntimes.log 2>&1 \
-            || echo "(simctl 仍不可用)"
-          tail -5 /tmp/simruntimes.log || true
-
-          echo "开始下载 iOS platform（体积较大，耐心等）"
-          # macOS runner 上没有 GNU timeout（会报 "timeout: command not found"）。
-          # 改用后台 + 轮询实现超时。
-          xcodebuild -downloadPlatform iOS > /tmp/dlplatform.log 2>&1 &
-          DLPID=$!
-          WAITED=0
-          while kill -0 "$DLPID" 2>/dev/null; do
-            sleep 15
-            WAITED=$((WAITED + 15))
-            if [ "$WAITED" -ge 1500 ]; then
-              echo "下载超时 1500s，终止"
-              kill -9 "$DLPID" 2>/dev/null || true
-              break
-            fi
-            echo "  ...已等待 ${WAITED}s"
-          done
-          wait "$DLPID" 2>/dev/null || echo "(downloadPlatform 返回非零)"
-          tail -30 /tmp/dlplatform.log || true
-
-          echo "--- 下载后复查 ---"
-          DEV="$(xcode-select -p)"
-          ls "$DEV/Platforms/iPhoneOS.platform/Developer/SDKs" 2>/dev/null || echo "(无 SDK)"
-          ls "$DEV/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/Runtimes" 2>/dev/null \
-            || echo "(仍无 runtime)"
-
-          # 真正决定后续能否 archive 的是「iphoneos SDK 是否存在」。
-          # 只要 SDK 在，就用 build -sdk iphoneos 绕过 destination 解析。
-          echo "--- iphoneos SDK ---"
-          if xcrun --sdk iphoneos --show-sdk-version; then
-            echo "SDK 就绪，后续可走 build -sdk iphoneos 兜底路径"
-          else
-            echo "(无 iphoneos SDK) —— 本路真正不可用"
-          fi
+          echo "开始下载 iOS platform（体积大，通常 5~15 分钟）"
+          xcodebuild -downloadPlatform iOS 2>&1 | tail -40 \
+            || echo "(downloadPlatform 失败，转 B/C 路)"
+          echo "--- 复查 destinations ---"
+          xcodebuild -showdestinations -project BydCarKeyApp/BydCarKeyApp.xcodeproj \
+            -scheme BydCarKeyApp 2>&1 | head -20 || true
 
       - name: 安装 XcodeGen
         run: |
@@ -138,9 +95,7 @@ jobs:
           fi
           xcodegen --version
 
-      # 现在矩阵只剩一条路，单测就直接跑（原条件 matrix.os == 'macos-13'
-      # 会让它永远跳过 —— macos-13 已退役，不再出现在矩阵里）。
-      - name: 先跑既有单测
+      - name: 先跑既有单测（仅参考，失败不阻断出包）
         id: tests
         continue-on-error: true
         working-directory: BydCarKey
@@ -157,156 +112,232 @@ jobs:
           ls -la
           /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" Resources/Info.plist || true
 
-      - name: 归档（不签名）
-        id: archive
-        working-directory: BydCarKeyApp
+      # ---------------------------------------------------------------------
+      # 编译：A / B / C 三级兜底，成功者把 .app 落到 $OUT_APP
+      # ---------------------------------------------------------------------
+      - name: 编译 iOS 15 二进制（A/B/C 三级兜底）
+        id: build
         run: |
-          set -o pipefail
+          set -uo pipefail
           ARCHIVE="$RUNNER_TEMP/BydCarKeyApp.xcarchive"
-          rm -rf "$ARCHIVE"
+          OUT_APP="$RUNNER_TEMP/out/BydCarKeyApp.app"
+          BUILD_LOG="$RUNNER_TEMP/build.log"
+          mkdir -p "$RUNNER_TEMP/out"
+          rm -rf "$OUT_APP"
+          : > "$BUILD_LOG"
 
-          # 不要把 clean 和 archive 写在同一条命令里：
-          # destination 解析一旦失败，连 clean 都会报
-          # "Found no destinations ... for action clean"，掩盖真正原因。
-          xcodebuild -project BydCarKeyApp.xcodeproj -scheme BydCarKeyApp clean 2>/dev/null || true
+          # 所有路共用的 iOS 15 硬约束
+          COMMON=(
+            IPHONEOS_DEPLOYMENT_TARGET=15.0
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGN_IDENTITY=
+            ENABLE_BITCODE=NO
+            ONLY_ACTIVE_ARCH=NO
+            SWIFT_VERSION=5.0
+            ARCHS=arm64
+            VALID_ARCHS=arm64
+          )
 
-          try_build() {
-            local tag="$1"; shift
-            echo "========== 尝试: $tag =========="
-            set +e
-            xcodebuild \
-              -project BydCarKeyApp.xcodeproj \
-              -scheme BydCarKeyApp \
-              -configuration Release \
-              -archivePath "$ARCHIVE" \
-              "$@" \
-              IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY= \
-              ENABLE_BITCODE=NO \
-              ONLY_ACTIVE_ARCH=NO \
-              archive > ../archive.log 2>&1
-            local rc=$?
-            set -e
-            tail -10 ../archive.log
-            echo "退出码: $rc"
-            if [ "$rc" -eq 0 ] && grep -q "BUILD SUCCEEDED" ../archive.log; then
-              return 0
-            fi
-            return 1
+          collect_app() {
+            local src="$1"
+            [ -d "$src" ] || return 1
+            rm -rf "$OUT_APP"
+            cp -R "$src" "$OUT_APP"
+            echo "[OK] 收集 .app: $src"
+            return 0
           }
 
-          rm -f ../archive.log
-          ok=0
-          if try_build "A: generic/platform=iOS" -destination "generic/platform=iOS"; then
-            ok=1
-          elif try_build "B: -sdk iphoneos 不带 destination" -sdk iphoneos; then
-            ok=1
-          elif try_build "C: 完全默认"; then
-            ok=1
-          fi
+          # ---- A: archive（需要 destination 可解析）----
+          try_A() {
+            echo "========== A: archive + generic/platform=iOS =========="
+            xcodebuild -project BydCarKeyApp.xcodeproj \
+              -scheme BydCarKeyApp \
+              -configuration Release \
+              -destination "generic/platform=iOS" \
+              -archivePath "$ARCHIVE" \
+              "${COMMON[@]}" \
+              archive >> "$BUILD_LOG" 2>&1
+            local rc=$?
+            if [ $rc -eq 0 ] && grep -q "BUILD SUCCEEDED" "$BUILD_LOG"; then
+              # 归档目录结构随 Xcode 版本差异较大，不能只认一条固定路径。
+              # 实测 Xcode 16.2 下 Products/Applications 里没有 .app，
+              # 但 archive 本身是成功的（** ARCHIVE SUCCEEDED **）。
+              for cand in \
+                "$ARCHIVE/Products/Applications/BydCarKeyApp.app" \
+                "$ARCHIVE/Products/Applications" \
+                "$ARCHIVE/Products" \
+                "$ARCHIVE"; do
+                if [ -d "$cand/BydCarKeyApp.app" ]; then
+                  collect_app "$cand/BydCarKeyApp.app" && return 0
+                fi
+              done
+              local fnd
+              fnd="$(find "$ARCHIVE" -maxdepth 6 -name 'BydCarKeyApp.app' -type d 2>/dev/null | head -1)"
+              if [ -n "$fnd" ]; then collect_app "$fnd" && return 0; fi
+              echo "A 归档成功但找不到 .app，目录结构："
+              find "$ARCHIVE" -maxdepth 4 -type d | head -20
+            fi
+            echo "A 失败（退出码 ${rc}）；见日志"; tail -8 "$BUILD_LOG"; return 1
+          }
 
-          if [ "$ok" != "1" ]; then
-            echo "=== archive 三条路都失败，改用 build -sdk iphoneos 兜底 ==="
-            # 为什么这条能成：archive 这个 action 强制要求先解析出一个
-            # 设备 destination（generic/platform=iOS 也会被拒：
-            # "error:iOS 18.2 is not installed"）。而 build 不需要 destination，
-            # 只要 SDK 存在就能产出 .app —— 这正是「补装 platform 失败但 SDK
-            # 本来就在（iPhoneOS18.2.sdk）」这个环境下的唯一可行路径。
-            set +e
-            xcodebuild \
-              -project BydCarKeyApp.xcodeproj \
+          # ---- B: build + -sdk iphoneos（build 动作不强制解析 destination）----
+          try_B() {
+            echo "========== B: build + -sdk iphoneos + SYMROOT =========="
+            local SYM="$RUNNER_TEMP/sym"
+            local DD="$RUNNER_TEMP/dd"
+            rm -rf "$SYM" "$DD"
+            xcodebuild -project BydCarKeyApp.xcodeproj \
               -scheme BydCarKeyApp \
               -configuration Release \
               -sdk iphoneos \
-              -derivedDataPath "$RUNNER_TEMP/dd" \
-              IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY= \
-              ENABLE_BITCODE=NO \
-              ONLY_ACTIVE_ARCH=NO \
-              build > ../archive.log 2>&1
-            rc=$?
-            set -e
-            tail -20 ../archive.log
-            echo "build 退出码: $rc"
-            if [ "$rc" -eq 0 ] && grep -q "BUILD SUCCEEDED" ../archive.log; then
-              APP="$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" \
-                     -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
-              if [ -n "$APP" ]; then
-                echo "找到 .app: $APP"
-                mkdir -p "$ARCHIVE/Products"
-                rm -rf "$ARCHIVE/Products/Applications"
-                mkdir -p "$ARCHIVE/Products/Applications"
-                cp -R "$APP" "$ARCHIVE/Products/Applications/"
-                # 手工补一份最小 Info.plist（避免 heredoc 在 YAML 缩进下
-                # 定界符对不齐的问题）
-                printf '%s\n' \
-                  '<?xml version="1.0" encoding="UTF-8"?>' \
-                  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-                  '<plist version="1.0"><dict><key>ApplicationProperties</key><dict/></dict></plist>' \
-                  > "$ARCHIVE/Info.plist"
-                ok=1
-                echo "兜底路径组装 xcarchive 成功"
-              else
-                echo "build 成功但没找到 .app"
-              fi
+              SYMROOT="$SYM" \
+              OBJROOT="$DD/obj" \
+              "${COMMON[@]}" \
+              build >> "$BUILD_LOG" 2>&1
+            local rc=$?
+            if [ $rc -eq 0 ] && grep -q "BUILD SUCCEEDED" "$BUILD_LOG"; then
+              collect_app "$SYM/Release-iphoneos/BydCarKeyApp.app" && return 0
+              local found
+              found="$(find "$SYM" "$DD" -maxdepth 8 -name 'BydCarKeyApp.app' -type d 2>/dev/null | head -1)"
+              [ -n "$found" ] && collect_app "$found" && return 0
             fi
-          fi
+            echo "B 失败（退出码 ${rc}）；见日志"; tail -8 "$BUILD_LOG"; return 1
+          }
 
-          if [ "$ok" != "1" ]; then
-            echo "=== 所有方案都失败，打印诊断 ==="
-            echo "--- SDK ---"; xcodebuild -showsdks 2>&1 | head -30 || true
-            echo "--- destinations ---"
-            xcodebuild -project BydCarKeyApp.xcodeproj -scheme BydCarKeyApp \
-              -showdestinations 2>&1 | head -40 || true
-            echo "--- archive.log 的 error ---"
-            grep -E "error:" ../archive.log | sort -u | head -30 || echo "(无)"
+          # ---- C: swiftc 裸编（完全不依赖 Xcode 工程与 SwiftPM）----
+          try_C() {
+            echo "========== C: swiftc 按模块裸编 =========="
+            local SDK TGT MOD SRC
+            SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+            TGT="arm64-apple-ios15.0"
+            MOD="$RUNNER_TEMP/mod"
+            SRC="$(pwd)/Sources"
+            rm -rf "$MOD"; mkdir -p "$MOD"
+            echo "SDK=$SDK"; echo "TARGET=$TGT"
+
+            # C1: 密码学模块（零 UIKit 依赖）
+            swiftc -sdk "$SDK" -target "$TGT" \
+              -module-name BydCarKeyCrypto \
+              -emit-module -emit-module-path "$MOD/BydCarKeyCrypto.swiftmodule" \
+              -emit-library -static -o "$MOD/libBydCarKeyCrypto.a" \
+              -swift-version 5 -O -no-color-diagnostics \
+              $(find ../BydCarKey/Sources/BydCarKeyCrypto -name '*.swift') \
+              >> "$BUILD_LOG" 2>&1 || { echo "C1 失败"; tail -25 "$BUILD_LOG"; return 1; }
+
+            # C2: 协议层模块（依赖 C1）
+            swiftc -sdk "$SDK" -target "$TGT" \
+              -module-name BydCarKey -I "$MOD" \
+              -emit-module -emit-module-path "$MOD/BydCarKey.swiftmodule" \
+              -emit-library -static -o "$MOD/libBydCarKey.a" \
+              -swift-version 5 -O -no-color-diagnostics \
+              $(find ../BydCarKey/Sources/BydCarKey -name '*.swift') \
+              >> "$BUILD_LOG" 2>&1 || { echo "C2 失败"; tail -25 "$BUILD_LOG"; return 1; }
+
+            # C3: App 可执行文件
+            rm -rf "$OUT_APP"; mkdir -p "$OUT_APP"
+            swiftc -sdk "$SDK" -target "$TGT" \
+              -module-name BydCarKeyApp -I "$MOD" -L "$MOD" \
+              -lBydCarKey -lBydCarKeyCrypto \
+              -swift-version 5 -O -parse-as-library -no-color-diagnostics \
+              -o "$OUT_APP/BydCarKeyApp" \
+              $(find "$SRC" -name '*.swift') \
+              >> "$BUILD_LOG" 2>&1 || { echo "C3 失败"; tail -25 "$BUILD_LOG"; return 1; }
+
+            # C4: Info.plist 直接复用上一步 XcodeGen 产出的那一份。
+            # 不用 heredoc 内联写 XML —— YAML block scalar 的前导缩进会污染
+            # heredoc 正文，导致 plist 出现前导空格、plutil 解析失败。
+            if [ -f Resources/Info.plist ]; then
+              cp Resources/Info.plist "$OUT_APP/Info.plist"
+            else
+              echo "C4 失败：Resources/Info.plist 不存在（XcodeGen 未产出）"
+              return 1
+            fi
+            # 补齐手工打包必需、而 XcodeGen 可能没写的键
+            PB=/usr/libexec/PlistBuddy
+            $PB -c "Set :CFBundleExecutable BydCarKeyApp" "$OUT_APP/Info.plist" 2>/dev/null \
+              || $PB -c "Add :CFBundleExecutable string BydCarKeyApp" "$OUT_APP/Info.plist"
+            $PB -c "Set :CFBundleIdentifier com.miktone.bydcarkey" "$OUT_APP/Info.plist" 2>/dev/null || true
+            $PB -c "Add :CFBundleSupportedPlatforms array" "$OUT_APP/Info.plist" 2>/dev/null || true
+            $PB -c "Add :CFBundleSupportedPlatforms:0 string iPhoneOS" "$OUT_APP/Info.plist" 2>/dev/null || true
+            $PB -c "Add :DTPlatformName string iphoneos" "$OUT_APP/Info.plist" 2>/dev/null || true
+            $PB -c "Add :UIDeviceFamily array" "$OUT_APP/Info.plist" 2>/dev/null || true
+            $PB -c "Add :UIDeviceFamily:0 integer 1" "$OUT_APP/Info.plist" 2>/dev/null || true
+            plutil -lint "$OUT_APP/Info.plist" >> "$BUILD_LOG" 2>&1 || true
+            echo "[OK] C 路产出可执行文件 + Info.plist"
+            return 0
+          }
+
+          ok=0
+          ( cd BydCarKeyApp && try_A ) && ok=1
+          if [ $ok -ne 1 ]; then ( cd BydCarKeyApp && try_B ) && ok=1; fi
+          if [ $ok -ne 1 ]; then ( cd BydCarKeyApp && try_C ) && ok=1; fi
+
+          if [ $ok -ne 1 ]; then
+            echo "===== 三条路全失败，打印诊断 ====="
+            echo "--- SDK 列表 ---"; xcodebuild -showsdks 2>&1 | head -30 || true
+            echo "--- 所有 error 行 ---"
+            grep -E "error:" "$BUILD_LOG" | sort -u | head -40 || echo "(无)"
             exit 1
           fi
-          echo "========== 归档成功 =========="
-          ls -la "$ARCHIVE/Products/Applications/" || true
 
+          echo "===== 产物检查 ====="
+          ls -la "$OUT_APP" || true
+          file "$OUT_APP/BydCarKeyApp" 2>/dev/null || true
+          lipo -info "$OUT_APP/BydCarKeyApp" 2>/dev/null || true
+          echo "MinimumOSVersion: $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$OUT_APP/Info.plist" 2>/dev/null || echo 未知)"
+
+      # ---------------------------------------------------------------------
+      # ad-hoc 签名 + 组 IPA（TrollStore 安装包）
+      # ---------------------------------------------------------------------
       - name: 打包未签名 IPA
-        if: steps.archive.outcome == 'success'
+        if: steps.build.outcome == 'success'
         run: |
           set -euo pipefail
-          ARCHIVE="$RUNNER_TEMP/BydCarKeyApp.xcarchive"
-          APP="$ARCHIVE/Products/Applications/BydCarKeyApp.app"
+          OUT_APP="$RUNNER_TEMP/out/BydCarKeyApp.app"
+          BUILD_LOG="$RUNNER_TEMP/build.log"
+          APP="$OUT_APP"
 
-          if [ ! -d "$APP" ]; then
-            echo "归档里没有 .app，实际结构："
-            find "$ARCHIVE" -maxdepth 4 -name "*.app" | head -10
+          [ -d "$APP" ] || { echo "没有 .app"; ls -la "$RUNNER_TEMP/out" || true; exit 1; }
+          [ -f "$APP/Info.plist" ] || { echo "缺 Info.plist"; exit 1; }
+          [ -f "$APP/BydCarKeyApp" ] || { echo "缺可执行文件"; ls -la "$APP"; exit 1; }
+
+          echo "===== 产物信息 ====="
+          du -sh "$APP"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist" || true
+          lipo -info "$APP/BydCarKeyApp" || true
+
+          # 硬性校验：必须是 iOS 15 可运行 + arm64，否则宁可失败也不出废包
+          MINV="$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")"
+          if [ "$MINV" != "15.0" ]; then
+            echo "::error::MinimumOSVersion=$MINV，不是 15.0，TrollStore 装不上 iOS 15"
+            exit 1
+          fi
+          if ! lipo -info "$APP/BydCarKeyApp" | grep -q arm64; then
+            echo "::error::可执行文件不含 arm64"
             exit 1
           fi
 
-          echo "===== 归档产物 ====="
-          du -sh "$APP"
-          echo "MinimumOSVersion: $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")"
-          echo "CFBundleIdentifier: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
-          lipo -info "$APP/BydCarKeyApp"
-
-          echo "===== ad-hoc 签名 ====="
+          echo "===== ad-hoc 签名（TrollStore 会再 ldid 一次，这里保证结构合法）====="
           ENT="BydCarKeyApp/Resources/BydCarKeyApp.entitlements"
-          # 先内层后外层，顺序不能反
           if [ -d "$APP/Frameworks" ]; then
             find "$APP/Frameworks" -maxdepth 1 -mindepth 1 | while read -r f; do
               case "$f" in
                 *.framework|*.dylib)
-                  codesign --force --sign - --timestamp=none "$f" 2>&1 || echo "  (跳过 $(basename "$f"))" ;;
+                  codesign --force --sign - --timestamp=none "$f" 2>&1 \
+                    || echo "  (跳过 $(basename "$f"))" ;;
               esac
             done
           fi
-          # 带 entitlements 失败就退回基础签名：宁可少 WiFi 功能也要能装
           if codesign --force --sign - --entitlements "$ENT" --timestamp=none "$APP" 2>&1; then
-            echo "已写入 entitlements"
+            echo "已写入 entitlements（wifi-info）"
           else
             echo "带 entitlements 失败，退回基础 ad-hoc"
             codesign --force --sign - --timestamp=none "$APP"
           fi
-          codesign --verify --verbose=2 "$APP" 2>&1 || echo "(verify 非零，ad-hoc 下可忽略)"
+          codesign --verify --verbose=2 "$APP" 2>&1 || echo "(ad-hoc verify 非零可忽略)"
           echo "--- 实际 entitlements ---"
           codesign -d --entitlements :- "$APP" 2>/dev/null || echo "(读不到)"
 
@@ -323,7 +354,8 @@ jobs:
       - name: 汇总错误
         if: always()
         run: |
-          for f in test.log archive.log; do
+          BUILD_LOG="$RUNNER_TEMP/build.log"
+          for f in "$BUILD_LOG" test.log; do
             if [ -f "$f" ]; then
               echo "----- $f -----"
               grep -E "error:" "$f" | sort -u | head -40 || echo "(无 error 行)"
@@ -331,11 +363,10 @@ jobs:
           done
 
       - name: 上传 IPA
-        if: steps.archive.outcome == 'success'
+        if: steps.build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          # 带上 runner 标签，两个 job 不会互相覆盖
-          name: BydCarKeyApp-ipa-${{ matrix.tag }}
+          name: BydCarKeyApp-ipa
           path: |
             ${{ runner.temp }}/BydCarKeyApp-unsigned.ipa
             ${{ runner.temp }}/BydCarKeyApp-unsigned.ipa.sha256
@@ -346,17 +377,17 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: logs-ipa-${{ matrix.tag }}
+          name: logs-ipa
           path: |
+            ${{ runner.temp }}/build.log
             test.log
-            archive.log
           if-no-files-found: warn
 
-      - name: 本路结果
+      - name: 结果
         if: always()
         run: |
-          if [ "${{ steps.archive.outcome }}" = "success" ]; then
-            echo "RESULT-${{ matrix.tag }}: IPA BUILD OK"
+          if [ "${{ steps.build.outcome }}" = "success" ]; then
+            echo "RESULT: IPA BUILD OK (iOS 15 / arm64 / unsigned)"
           else
-            echo "RESULT-${{ matrix.tag }}: FAILED"
+            echo "RESULT: FAILED"
           fi

@@ -60,6 +60,9 @@ targets:
 
     sources:
       - path: Sources
+      # Asset Catalog。XcodeGen 会把它识别成资源并编译成 Assets.car，
+      # 里面的 AppIcon 由 ASSETCATALOG_COMPILER_APPICON_NAME 指定。
+      - path: Resources/Assets.xcassets
 
     dependencies:
       - package: BydCarKey
@@ -76,8 +79,9 @@ targets:
         # 否则两个值会互相覆盖，导致权限键丢失。
         # 归档时不签名，但 entitlements 仍要参与，打包阶段手动作 ad-hoc 签名
         CODE_SIGN_ENTITLEMENTS: Resources/BydCarKeyApp.entitlements
-        # 不用 Asset Catalog，避免因缺少 AppIcon 导致的归档告警
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        # 启用 Asset Catalog 里的 AppIcon。
+        # 图标文件在 Resources/Assets.xcassets/AppIcon.appiconset/。
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
     # Info.plist 由 XcodeGen 生成，声明全部权限用途与后台模式。
     # 每一项都是 iOS 15 就存在的键，没有新系统依赖。
@@ -111,10 +115,9 @@ targets:
         # 运动与健身：静止检测与走动唤醒用 CoreMotion。
         NSMotionUsageDescription: >-
           用于判断手机是否静止（如放在口袋或桌上），以减少无意义的蓝牙扫描耗电。
-
-        # 相机：扫二维码导入 Android 端已经绑定好的凭证。
-        # 注意：原来的「扫码」页是**生成**二维码给手表扫，不需要相机；
-        # 这里是为了用手机摄像头**读**凭证二维码，省掉手抄 28 位十六进制。
+        # 相机：扫凭证二维码导入已绑定的车钥匙。
+        # 注意原来的「扫码授权」页是**生成**二维码给手表扫，不需要相机；
+        # 这条是为了用摄像头**读**二维码，省掉手抄 28 位十六进制载荷。
         NSCameraUsageDescription: >-
           需要用相机扫描凭证二维码，把已绑定的车钥匙导入本机。
 

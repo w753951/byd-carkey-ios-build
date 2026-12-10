@@ -19,150 +19,33 @@ import BydCarKey
 
 struct ContentView: View {
 
-    @ObservedObject var model: SessionModel
+    /// 只持有引用，不订阅 @Published。
+    /// 之前这里是 @ObservedObject —— model 任何一个 @Published 变化
+    /// 都会让 ContentView 重建，进而四个 Tab 全部重建，
+    /// 这是整体卡顿与闪烁的主因。订阅下沉到各 Tab 内部。
+    let model: SessionModel
 
     var body: some View {
         TabView {
-            StatusTab(model: model)
-                .tabItem { Label("状态", systemImage: "car.fill") }
+            // 严格对齐 Android 的四页：车辆 / 蓝牙 / 消息 / 用户。
+            VehicleTabView(model: model)
+                .tabItem { Label("车辆", systemImage: "car.fill") }
 
-            ControlTab(model: model)
-                .tabItem { Label("控制", systemImage: "dot.radiowaves.left.and.right") }
+            BleTabView(model: model)
+                .tabItem { Label("蓝牙", systemImage: "antenna.radiowaves.left.and.right") }
 
-            // 扫码授权：补齐 Android 的 QR 链路（iOS 之前完全没有）
-            QrAuthView(model: model)
-                .tabItem { Label("扫码", systemImage: "qrcode.viewfinder") }
+            MessageTabView(model: model)
+                .tabItem { Label("消息", systemImage: "ellipsis.bubble") }
 
-            LogTab(model: model)
-                .tabItem { Label("日志", systemImage: "text.alignleft") }
+            UserTabView(model: model)
+                .tabItem { Label("用户", systemImage: "person.crop.circle") }
         }
     }
 }
 
-// MARK: - 状态页
+// MARK: - 消息页
 
-private struct StatusTab: View {
-
-    @ObservedObject var model: SessionModel
-
-    var body: some View {
-        NavigationView {
-            Form {
-                Section(header: Text("链路")) {
-                    row("蓝牙", model.linkText)
-                    row("引擎", model.engineText)
-                    row("扫描档", model.scanModeText)
-                    row("RSSI", model.lastRssi.map { "\($0) dBm" } ?? "—")
-                    row("判定", model.verdict.isEmpty ? "—" : model.verdict)
-                    row("动作", model.latestAction.isEmpty ? "—" : model.latestAction)
-                }
-
-                Section(header: Text("车况")) {
-                    Text(model.carSummary)
-                        .font(.callout)
-                        .foregroundColor(.secondary)
-                }
-
-                Section(header: Text("自动化"),
-                        footer: Text("启动后会话会按配置的 RSSI 门限自动近场解锁 / 远离上锁。"
-                                     + "需要允许蓝牙权限，否则扫描不会开始。")) {
-                    Button {
-                        model.toggleRunning()
-                    } label: {
-                        HStack {
-                            Spacer()
-                            Text(model.running ? "停止自动化" : "启动自动化")
-                                .bold()
-                            Spacer()
-                        }
-                    }
-                    .foregroundColor(model.running ? .red : .accentColor)
-
-                    Button("手动重新判定") { model.rejudge() }
-                }
-            }
-            .navigationTitle("BYD 车钥匙")
-        }
-        .navigationViewStyle(.stack)
-    }
-
-    private func row(_ k: String, _ v: String) -> some View {
-        HStack(alignment: .top) {
-            Text(k).foregroundColor(.secondary)
-            Spacer()
-            Text(v)
-                .multilineTextAlignment(.trailing)
-                .font(.callout.monospacedDigit())
-        }
-    }
-}
-
-// MARK: - 控制页
-
-private struct ControlTab: View {
-
-    @ObservedObject var model: SessionModel
-
-    /// 两列网格。
-    private let cols = [GridItem(.flexible()), GridItem(.flexible())]
-
-    var body: some View {
-        NavigationView {
-            ScrollView {
-                LazyVGrid(columns: cols, spacing: 12) {
-                    ForEach(BydKeyCodes.Action.allCases, id: \.self) { action in
-                        Button {
-                            model.perform(action)
-                        } label: {
-                            VStack(spacing: 6) {
-                                Image(systemName: icon(for: action))
-                                    .font(.title2)
-                                Text(action.title)
-                                    .font(.callout)
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 76)
-                        }
-                        // 解锁是高风险动作，Android 侧也标 danger
-                        .foregroundColor(action.isDanger ? .orange : .accentColor)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(action.isDanger ? Color.orange : Color.accentColor,
-                                        lineWidth: 1)
-                        )
-                    }
-                }
-                .padding()
-
-                Text("动作需要数字钥匙认证通过（引擎显示「已认证」）后才有效。")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal)
-                    .padding(.bottom, 24)
-            }
-            .navigationTitle("车控")
-        }
-        .navigationViewStyle(.stack)
-    }
-
-    private func icon(for a: BydKeyCodes.Action) -> String {
-        switch a {
-        case .unlock: return "lock.open"
-        case .lock: return "lock"
-        case .trunk, .openRearDoor: return "car.rear"
-        case .closeRearDoor: return "car.rear.and.tire.marks"
-        case .windowClose: return "arrow.up.square"
-        case .acOn, .acOff: return "snowflake"
-        case .stall: return "power"
-        case .startEngine: return "key.fill"
-        case .flashLight: return "light.max"
-        case .searchAuto: return "location.magnifyingglass"
-        }
-    }
-}
-
-// MARK: - 日志页
-
-private struct LogTab: View {
+struct MessageTabView: View {
 
     @ObservedObject var model: SessionModel
 
@@ -172,8 +55,6 @@ private struct LogTab: View {
                 Section(header: Text("凭证")) {
                     CredentialSection(model: model)
                 }
-
-                ImportSection(model: model)
 
                 Section(header: Text("会话日志")) {
                     if model.logs.isEmpty {
@@ -191,7 +72,7 @@ private struct LogTab: View {
                     }
                 }
             }
-            .navigationTitle("日志")
+            .navigationTitle("消息")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -217,6 +98,8 @@ private struct CredentialSection: View {
     @State private var password = ""
     @State private var mode: BydKeyCodes.ProtocolMode = .dk
     @State private var message = ""
+    /// 扫码导入面板。用摄像头**读**凭证二维码，省掉手抄 28 位十六进制。
+    @State private var showScanner = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -234,7 +117,7 @@ private struct CredentialSection: View {
                 field("车辆 MAC", $mac)
             } else {
                 field("手机号 / 用户标识 (11 位)", $uid)
-                field("密码", $password)
+                field("密码 或 28 位载荷", $password)
             }
 
             field("VIN (可空)", $vin)
@@ -246,10 +129,28 @@ private struct CredentialSection: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
+
+            // 扫码导入：把已绑定好的车钥匙凭证整包写进本机。
+            // 注意这跟「扫码授权」是两回事 —— 那个是生成二维码给手表扫，
+            // 这个是用手机摄像头读一张凭证二维码。
+            Button {
+                showScanner = true
+            } label: {
+                HStack {
+                    Spacer()
+                    Text("扫码导入").bold()
+                    Spacer()
+                }
+            }
+            .buttonStyle(BorderlessButtonStyle())
+            .padding(.vertical, 6)
         }
         .textInputAutocapitalization(.never)
         .disableAutocorrection(true)
         .onAppear(perform: load)
+        .sheet(isPresented: $showScanner) {
+            ScanImportView(model: model)
+        }
     }
 
     private func field(_ title: String, _ binding: Binding<String>) -> some View {
@@ -274,139 +175,25 @@ private struct CredentialSection: View {
         if mode == .dk {
             store.setDkHex(dkHex.trimmingCharacters(in: .whitespacesAndNewlines))
             store.setMac(mac.trimmingCharacters(in: .whitespacesAndNewlines))
-            message = store.hasDk ? "已保存 DK" : "DK 格式不正确（需 32 位十六进制）"
+            // hasDk / hasLegacy 是 StoredKey 的成员，不是 CarKeyStore 的。
+            // store.key() 会按当前 mode 校验完整性，用它判断最准确。
+            message = (store.key() != nil) ? "已保存 DK" : "DK 格式不正确（需 32 位十六进制）"
         } else {
             store.setUid11(uid.trimmingCharacters(in: .whitespacesAndNewlines))
-            store.setPassword(password)
-            message = store.hasLegacy ? "已保存老协议凭证" : "uid 或密码不完整"
+            // 关键分叉：手输的可能是 28 位十六进制载荷，也可能是明文口令。
+            // 前者必须走 setPasswordHex（不做 MD5），后者才走 setPassword。
+            // 一刀切都走 setPassword 就会对载荷二次哈希，车上必然认证失败。
+            let p = password.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isHexPayload = (p.count == 28) && p.allSatisfy { $0.isHexDigit }
+            if isHexPayload {
+                store.setPasswordHex(p)
+            } else if !p.isEmpty {
+                store.setPassword(p)
+            }
+            message = (store.key() != nil)
+                ? "已保存老协议凭证（密码来源：\(store.pwdSource())）"
+                : "uid 或密码不完整"
         }
         model.appendLog(message)
-    }
-}
-
-// MARK: - Android 凭证一键导入
-
-/// 把 Android 端已绑定好的凭证粘进来，直接可用。
-///
-/// 用户当前这台车在 MuMu 里是**老协议**绑定，扫码拿不到可用的钥匙材料，
-/// 但凭证本身已经在 Android 上拿到了。把 `credentials_extracted.json`
-/// 或 `ble_watch_session` 的 JSON 粘进这里即可，不必重新授权。
-private struct ImportSection: View {
-
-    @ObservedObject var model: SessionModel
-
-    @State private var json = ""
-    @State private var report: ImportReport?
-    @State private var showEditor = false
-    /// 摄像头扫码导入。原来那个「扫码」标签页是**生成**二维码给手表扫，
-    /// 走云端授权；这里才是用手机摄像头**读**凭证二维码，两条路完全不同。
-    @State private var showScanner = false
-
-    var body: some View {
-        Section(
-            header: Text("从 Android 导入"),
-            footer: Text("粘贴 Android 端导出的 `credentials_extracted.json`，"
-                         + "或 `ble_watch_session` 的 JSON。"
-                         + "老协议会写入 MAC / 11 位标识 / 28 位十六进制蓝牙密码。")
-        ) {
-            HStack {
-                Text("当前状态").foregroundColor(.secondary)
-                Spacer()
-                Text(statusText)
-                    .font(.callout)
-                    .foregroundColor(statusOK ? .green : .orange)
-            }
-            HStack {
-                Text("密码来源").foregroundColor(.secondary)
-                Spacer()
-                Text(model.store.pwdSource())
-                    .font(.caption.monospaced())
-            }
-
-            Button {
-                json = CredentialImport.templateJSON(
-                    vin: model.store.vin(),
-                    mac: model.store.mac()
-                )
-                showEditor = true
-            } label: {
-                HStack {
-                    Spacer()
-                    Text("粘贴凭证 JSON").bold()
-                    Spacer()
-                }
-            }
-
-            // 扫二维码导入：手机上省掉手抄 28 位十六进制
-            Button {
-                showScanner = true
-            } label: {
-                HStack {
-                    Spacer()
-                    Text("扫码导入").bold()
-                    Spacer()
-                }
-            }
-
-            if let r = report {
-                ForEach(Array(r.steps.enumerated()), id: \.offset) { _, s in
-                    Text("· \(s)")
-                        .font(.caption2.monospaced())
-                        .foregroundColor(.secondary)
-                }
-                if r.legacyReady {
-                    Text("已就绪：回到「状态」页启动自动化即可。")
-                        .font(.caption)
-                        .foregroundColor(.green)
-                }
-            }
-        }
-        .sheet(isPresented: $showEditor) {
-            NavigationView {
-                VStack(spacing: 10) {
-                    TextEditor(text: $json)
-                        .font(.caption.monospaced())
-                        .textInputAutocapitalization(.never)
-                        .disableAutocorrection(true)
-                        .border(Color.gray.opacity(0.3))
-                    HStack {
-                        Button("清空") { json = "" }
-                        Spacer()
-                        // iOS 15 兼容性坑：Button 上的 .bold() 和 .fontWeight() 都是
-                        // View 扩展，只在 iOS 16+ 可用。唯一 13+ 可用的写法是把
-                        // 加粗放在 Text 上（Text.bold()），所以这里用 label 形式。
-                        Button {
-                            let r = CredentialImport.apply(json: json, to: model.store)
-                            report = r
-                            model.appendLog("导入凭证：\(r.legacyReady ? "成功" : "不完整")")
-                            showEditor = false
-                        } label: {
-                            Text("导入").bold()
-                        }
-                    }
-                }
-                .padding()
-                .navigationTitle("导入凭证")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarLeading) {
-                        Button("关闭") { showEditor = false }
-                    }
-                }
-            }
-            .navigationViewStyle(.stack)
-        }
-        // 摄像头扫码：AVFoundation 全屏取景，扫到 JSON 立即导入并回显结果
-        .sheet(isPresented: $showScanner) {
-            ScanImportView(model: model)
-        }
-    }
-
-    private var statusOK: Bool { model.store.hasLegacy || model.store.hasDk }
-
-    private var statusText: String {
-        if model.store.hasLegacy { return "老协议可用" }
-        if model.store.hasDk { return "DK 可用" }
-        return "凭证不完整"
     }
 }

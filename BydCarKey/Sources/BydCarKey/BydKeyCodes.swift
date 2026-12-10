@@ -209,7 +209,6 @@ public enum BydKeyCodes {
     public enum PrefKey {
         public static let carkeyEnabled = "carkey_enabled"
         public static let carkeyAuto = "carkey_auto"
-        /// Android `getMode()` 真实读取的键。实测值 `legacy` / `dk`。
         public static let carkeyMode = "carkey_mode"
         public static let carkeyModePinned = "carkey_mode_pinned"
         public static let bleDkKey = "ble_dk_key"

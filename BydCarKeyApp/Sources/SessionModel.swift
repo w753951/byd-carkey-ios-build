@@ -12,6 +12,8 @@
 
 import Foundation
 import Combine
+import CoreLocation
+import SwiftUI
 import BydCarKey
 
 /// 一条日志。
@@ -20,12 +22,14 @@ struct LogLine: Identifiable, Equatable {
     let at: Date
     let text: String
 
-    /// 时分秒，够用且不占宽度。
-    var stamp: String {
+    /// 时分秒。DateFormatter 创建很贵，必须复用同一个实例。
+    private static let fmt: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
-        return f.string(from: at)
-    }
+        return f
+    }()
+
+    var stamp: String { LogLine.fmt.string(from: at) }
 }
 
 /// SwiftUI 与 CarKeySession 之间的桥接层。
@@ -51,6 +55,8 @@ final class SessionModel: ObservableObject {
     @Published private(set) var engineText = "未连接"
     @Published private(set) var scanModeText = "—"
     @Published private(set) var verdict = ""
+    /// 最近一次判定结果（结构体），供蓝牙页顶部卡片使用。
+    @Published private(set) var lastVerdict: Verdict?
     @Published private(set) var lastRssi: Int?
     @Published private(set) var latestAction = ""
     @Published private(set) var logs: [LogLine] = []
@@ -82,6 +88,8 @@ final class SessionModel: ObservableObject {
         }
 
         appendLog("界面已就绪")
+        reloadAuthorization()
+        refreshLocationAuthorization()
         refreshSnapshot()
     }
 
@@ -99,13 +107,14 @@ final class SessionModel: ObservableObject {
             scanModeText = m.title
         case .verdict(let v):
             verdict = Self.describe(v)
+            lastVerdict = v
         case .action(let a):
             latestAction = a.title
             appendLog("已执行动作：\(a.title)")
         case .chainStep(let step):
             appendLog("链式步骤：\(step.title) \(step.ok ? "成功" : "失败") · \(step.note)")
         case .carState(let text):
-            carSummary = text
+            setIfChanged(\.carSummary, text)
         case .log(let text):
             appendLog(text)
         }
@@ -126,18 +135,35 @@ final class SessionModel: ObservableObject {
 
     // MARK: - 操作
 
+    /// 启动/停止采集。
+    ///
+    /// 关键修正：原实现无条件把 running 置 true，但 session.start() 在
+    /// 凭证缺失/总开关关闭时会静默失败并提前 return —— 于是界面显示
+    /// 红色「停止采集」，实际什么都没在采。现在按真实返回值更新状态，
+    /// 失败时明确告诉用户缺什么。
     func toggleRunning() {
         if running {
             session.stop()
             running = false
-            appendLog("自动化已停止")
+            lastStartError = nil
+            appendLog("采集已停止")
         } else {
-            session.start()
-            running = true
-            appendLog("自动化已启动")
+            let ok = session.start()
+            running = ok
+            if ok {
+                lastStartError = nil
+                appendLog("采集已启动")
+            } else {
+                let why = session.lastStartFailure ?? "未知原因"
+                lastStartError = why
+                appendLog("采集未能启动：\(why)")
+            }
         }
         refreshSnapshot()
     }
+
+    /// 最近一次启动失败的原因（界面用来提示缺什么）。
+    @Published private(set) var lastStartError: String?
 
     func perform(_ action: BydKeyCodes.Action) {
         session.perform(action)
@@ -149,15 +175,36 @@ final class SessionModel: ObservableObject {
 
     // MARK: - 日志
 
+    /// 追加日志。
+    ///
+    /// 关键：不能每来一条就改 @Published logs —— 那会让日志页整表重建，
+    /// RSSI 高频日志时直接把界面拖死。改为先进缓冲，最多 4 Hz 合并刷新一次。
     func appendLog(_ text: String) {
-        logs.append(LogLine(at: Date(), text: text))
-        if logs.count > maxLogs {
-            logs.removeFirst(logs.count - maxLogs)
+        pendingLogs.append(LogLine(at: Date(), text: text))
+        if pendingLogs.count > maxLogs { pendingLogs.removeFirst(pendingLogs.count - maxLogs) }
+        scheduleLogFlush()
+    }
+
+    private var pendingLogs: [LogLine] = []
+
+    private func scheduleLogFlush() {
+        guard !pendingFlush else { return }
+        pendingFlush = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self = self else { return }
+            self.pendingFlush = false
+            guard !self.pendingLogs.isEmpty else { return }
+            var merged = self.logs
+            merged.append(contentsOf: self.pendingLogs)
+            self.pendingLogs.removeAll(keepingCapacity: true)
+            if merged.count > self.maxLogs { merged.removeFirst(merged.count - self.maxLogs) }
+            self.logs = merged
         }
     }
 
     func clearLogs() {
-        logs.removeAll(keepingCapacity: true)
+        pendingLogs.removeAll(keepingCapacity: true)
+        logs = []
     }
 
     // MARK: - 快照
@@ -168,7 +215,7 @@ final class SessionModel: ObservableObject {
         let states = session.states
 
         // 判定器里存的是经 EMA/中值/离群过滤后的有效值，比原始广播 RSSI 稳。
-        lastRssi = session.judge.judgedValue
+        setIfChanged(\.lastRssi, session.judge.judgedValue)
 
         var parts: [String] = []
         parts.append("锁：\(Self.lockText(states.lockedFresh(now: now)))")
@@ -191,12 +238,307 @@ final class SessionModel: ObservableObject {
             parts.append(doors)
         }
 
-        carSummary = parts.joined(separator: "  ")
+        setIfChanged(\.carSummary, parts.joined(separator: "  "))
+
+        // 扫描档位与采集状态也要按值判重，否则每秒都会触发重绘
+        setIfChanged(\.collectStateText, computeCollectStateText())
+        setIfChanged(\.collectStateDetail, computeCollectStateDetail())
+        setIfChanged(\.authBadgeText, isAuthorized ? "已授权" : "未授权")
+        setIfChanged(\.stateSummaryLine, computeStateSummaryLine())
+    }
+
+    /// 只在值真的变化时才发布，把 1 Hz 全量重绘压到几乎为零。
+    private func setIfChanged<V: Equatable>(_ keyPath: ReferenceWritableKeyPath<SessionModel, V>, _ value: V) {
+        if self[keyPath: keyPath] != value {
+            self[keyPath: keyPath] = value
+        }
     }
 
     private static func lockText(_ v: UInt8?) -> String {
         guard let v = v else { return "未知" }
         if v == CarStates.unknown { return "未知" }
         return v == 0 ? "已上锁" : "未上锁"
+    }
+
+    // MARK: - 蓝牙页派生状态
+    //
+    // 关键：这些值**不能**在 body 里现算。
+    // 原实现每个属性都现读 Keychain / 现调 CarStates，body 每秒重算一次，
+    // 就是卡顿与闪烁的根源。改为：
+    //   · 缓存值用 @Published 存；
+    //   · 只在 refreshSnapshot() 里更新，并逐项判重；
+    //   · 界面直接读缓存。
+
+    /// 顶部授权胶囊文案。
+    @Published private(set) var authBadgeText: String = "未授权"
+    /// 采集状态短文案（未采集/采集中/已暂停）。
+    @Published private(set) var collectStateText: String = "未采集"
+    /// 采集状态详细说明。
+    @Published private(set) var collectStateDetail: String = ""
+    /// 一行状态摘要。
+    @Published private(set) var stateSummaryLine: String = ""
+
+    /// 总开关（缓存，避免 body 里回 Keychain）。
+    @Published private(set) var keySwitchOn: Bool = true
+    /// 是否已授权（总开关 + 凭证齐备）。
+    @Published private(set) var isAuthorized: Bool = false
+
+    /// 采集状态圆点颜色。
+    var collectDotColor: Color {
+        if !isAuthorized || !running { return .gray }
+        return collectStateText == "采集中" ? .green : .orange
+    }
+
+    /// 顶部三项指标文案。
+    var verdictKindText: String {
+        guard let v = lastVerdict else { return "—" }
+        switch v.kind {
+        case .none: return "无动作"
+        case .near: return "近场"
+        case .away: return "远场"
+        case .blocked: return "已阻断"
+        }
+    }
+
+    var judgedText: String {
+        guard let r = lastRssi else { return "-- dBm" }
+        return "\(r) dBm"
+    }
+
+    // MARK: 车辆页展示用的派生文案
+
+    /// 车辆标题：优先用户起的名字，否则用默认名。
+    var vehicleTitle: String {
+        let n = UserDefaults.standard.string(forKey: "user.carName") ?? ""
+        return n.isEmpty ? "我的比亚迪" : n
+    }
+
+    var lockStateText: String {
+        guard let v = session.states.lockedFresh(now: ProcessInfo.processInfo.systemUptime) else { return "未知" }
+        if v == CarStates.unknown { return "未知" }
+        return v == 0 ? "已上锁" : "未上锁"
+    }
+
+    var powerStateText: String {
+        guard let v = session.states.powered(now: ProcessInfo.processInfo.systemUptime) else { return "未知" }
+        return v ? "ON" : "OFF"
+    }
+
+    var doorStateText: String {
+        guard let v = session.states.driverDoorOpen(now: ProcessInfo.processInfo.systemUptime) else { return "未知" }
+        return v ? "开" : "关"
+    }
+    // MARK: 计算（只在 refreshSnapshot 里调）
+
+    private func computeCollectStateText() -> String {
+        if !isAuthorized { return "未采集 · 未授权" }
+        if !running { return "未采集 · 未启动" }
+        let now = ProcessInfo.processInfo.systemUptime
+        let text = session.guardEngine.conclusionText(now: now)
+        return text.hasPrefix("采集中") ? "采集中" : text
+    }
+
+    private func computeCollectStateDetail() -> String {
+        let now = ProcessInfo.processInfo.systemUptime
+        var lines: [String] = []
+        lines.append(session.guardEngine.conclusionText(now: now))
+
+        switch session.guardEngine.suppressionReason(now: now) {
+        case .none:
+            break
+        case .workPause(let ms):
+            lines.append("上班时间暂停中，剩余 \(Int(ms / 1000)) 秒")
+        case .still:
+            lines.append("手机静止，已停采省电")
+        case .wifi:
+            lines.append("已连接指定 WiFi，已停采省电")
+        }
+
+        lines.append("扫描档：\(scanModeText)")
+        if let r = lastRssi {
+            let enter = session.judge.enterThreshold(now: now)
+            let exit = session.judge.exitThreshold(now: now)
+            lines.append("判定值 \(r) dBm（进入 \(enter) / 离开 \(exit)）")
+        } else {
+            lines.append("尚未收到 RSSI 采样")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func computeStateSummaryLine() -> String {
+        let unlock = lastVerdict == nil ? "·" : "✓"
+        let lock = latestAction.isEmpty ? "·" : "✓"
+        let key = isAuthorized ? "✓" : "✗"
+        return "钥匙\(key) 授权\(key) 解锁\(unlock) 锁车\(lock) · \(collectStateText)"
+    }
+
+    /// 定时器驱动。内部逐项判重，值没变就不触发任何重绘。
+    func tick() {
+        refreshSnapshot()
+        refreshLocationAuthorization()
+        refreshKeepAlive()
+    }
+
+    /// 进页面时立刻算一次。
+    func refreshNow() {
+        reloadAuthorization()
+        refreshLocationAuthorization()
+        refreshSnapshot()
+    }
+
+    /// 重新读取授权态（写凭证后必须调一次）。
+    func reloadAuthorization() {
+        keySwitchOn = store.enabled
+        isAuthorized = store.enabled && store.key() != nil
+        authBadgeText = isAuthorized ? "已授权" : "未授权"
+        let bt = store.mac()
+        if boundTarget != bt { boundTarget = bt }
+        refreshSnapshot()
+    }
+
+    // MARK: - 操作
+
+    /// 总开关。关闭时顺带停会话，否则扫描还在跑。
+    func setKeySwitch(_ on: Bool) {
+        store.enabled = on
+        keySwitchOn = on
+        if !on && running {
+            session.stop()
+            running = false
+            appendLog("总开关关闭，已停止采集")
+        }
+        appendLog(on ? "总开关已打开" : "总开关已关闭")
+        reloadAuthorization()
+    }
+
+    /// 控制模式：蓝牙优先 / 仅云端。
+    func setControlMode(ble: Bool) {
+        config.setKeyMode(ble ? BleTuneConfig.modeBle : BleTuneConfig.modeCloud)
+        appendLog(ble ? "控制模式：蓝牙优先" : "控制模式：仅云端")
+        // 只改这一个值，不必整页重算
+        setIfChanged(\.configVersion, configVersion &+ 1)
+    }
+
+    /// 配置变更计数：界面靠它感知设置页的改动，而不必每秒重读。
+    @Published private(set) var configVersion: Int = 0
+
+    /// 直接写单个布尔参数（来自蓝牙页开关）。
+    func setTuneBool(_ key: String, _ on: Bool) {
+        config.set(key, on ? "1" : "0")
+        configVersion &+= 1
+        refreshSnapshot()
+    }
+
+    // MARK: - 后台保活
+
+    /// 保活层状态文案。
+    @Published private(set) var keepAliveText: String = "未启动"
+    /// 保活诊断信息（展开看具体哪层在工作）。
+    @Published private(set) var keepAliveDiag: [String] = []
+
+    /// 启用/关闭后台保活。
+    func setKeepAlive(_ on: Bool) {
+        let k = session.keeper
+        if on {
+            k.onState = { [weak self] st in
+                DispatchQueue.main.async { self?.keepAliveText = st.text }
+            }
+            k.start()
+            appendLog("后台保活已启用")
+        } else {
+            k.stop()
+            appendLog("后台保活已关闭")
+        }
+        refreshKeepAlive()
+    }
+
+    /// 刷新保活状态与诊断。
+    func refreshKeepAlive() {
+        let k = session.keeper
+        let t = k.state.text
+        if keepAliveText != t { keepAliveText = t }
+        let d = k.diagnose()
+        if keepAliveDiag != d { keepAliveDiag = d }
+    }
+
+    var keepAliveOn: Bool { session.keeper.enabled }
+    // MARK: - 扫描与绑定（「添加车辆」用）
+
+    /// 已绑定的目标车辆名（空表示未绑定）。
+    @Published private(set) var boundTarget: String = ""
+    /// 扫描中标记。
+    @Published private(set) var discovering = false
+
+    /// 开始裸扫描，把发现到的设备回调出去。
+    /// 这条路径不需要凭证，也不需要云端 —— 纯 CoreBluetooth。
+    func beginDiscovery(_ onDevice: @escaping (DiscoveredDevice) -> Void) {
+        guard !discovering else { return }
+        discovering = true
+        session.onDiscoverDevice = { dev in
+            DispatchQueue.main.async { onDevice(dev) }
+        }
+        session.startDiscovery()
+        appendLog("开始搜索周边蓝牙设备")
+    }
+
+    func endDiscovery() {
+        guard discovering else { return }
+        discovering = false
+        session.onDiscoverDevice = nil
+        session.stopDiscovery()
+        appendLog("已停止搜索")
+    }
+
+    /// 绑定目标车辆。
+    func bindTarget(_ dev: DiscoveredDevice) {
+        session.bindTarget(dev)
+        boundTarget = dev.name ?? dev.id.uuidString
+        appendLog("已绑定车辆：\(boundTarget)")
+        refreshSnapshot()
+    }
+
+    /// 主动试连一次（验证绑定是否有效）。
+    func connectBound() {
+        session.connectBoundTarget()
+        appendLog("正在连接已绑定车辆…")
+    }
+    // MARK: - 扫码授权落库
+
+    /// 把扫码授权拿到的凭证写入本机。
+    /// 写完立刻重算授权态，界面上「未授权」会马上变成「已授权」。
+    func saveQrCredential(dkHex: String, mac: String, vin: String) {
+        store.setMode(.dk)
+        store.setDkHex(dkHex.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !mac.isEmpty { store.setMac(mac) }
+        if !vin.isEmpty { store.setVin(vin) }
+        // 授权后默认打开总开关
+        store.enabled = true
+        reloadAuthorization()
+        appendLog("扫码授权完成，已切换到新协议（DK）")
+        if store.key() == nil {
+            appendLog("警告：凭证校验未通过，请检查 DK 是否为 32 位十六进制")
+        }
+    }
+
+    // MARK: - 定位
+
+    private let locationManager = CLLocationManager()
+    /// 定位授权（缓存，避免 body 里 new 一个 CLLocationManager）。
+    @Published private(set) var locationAuthorized: Bool = true
+
+    func refreshLocationAuthorization() {
+        let st = locationManager.authorizationStatus
+        let ok = (st == .authorizedWhenInUse || st == .authorizedAlways)
+        if locationAuthorized != ok { locationAuthorized = ok }
+    }
+
+    /// 跳到本 App 的系统设置页。
+    func openLocationSettings() {
+        appendLog("请到 设置 → 隐私 → 定位服务 打开本 App 的定位权限")
+        #if os(iOS)
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+        #endif
     }
 }

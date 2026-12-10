@@ -3,18 +3,47 @@
 <plist version="1.0">
 <dict>
     <!--
-      仅声明读取 WiFi 名称的能力，用于「在指定 WiFi 下暂停自动上锁」。
-
-      刻意不写 application-identifier / team-identifier / platform-application：
-      本 App 走 ad-hoc 签名 + TrollStore 安装，这三个键由 TrollStore 安装时
-      自行补齐。若在这里硬写一个假的 team，反而会导致安装器校验失败。
-
-      XinaA15 是内核级越狱（amfid 已打补丁），因此这条 entitlement
-      即使没有描述文件背书也会被系统认可，SSID 能读出来。
-      万一某台设备读不到，WifiPauseGuard 会返回空串并安全降级为「不暂停」，
-      不会影响其它功能。
+      XinaA15 是内核级越狱（amfid / trustcache 已打补丁），
+      以下 entitlement 即使没有 Apple 描述文件背书也会被系统认可。
+      这些键的作用是让系统把本 App 当作「后台常驻的数字钥匙客户端」对待，
+      而不是普通 App —— 这是 iOS 上能做到「接近 Android 白名单保活」的正道。
     -->
+
+    <!-- 1) 读取 WiFi 名称：用于「在指定 WiFi 下暂停自动上锁」 -->
     <key>com.apple.developer.networking.wifi-info</key>
+    <true/>
+
+    <!--
+      2) 蓝牙后台常驻模式。
+      与 Info.plist 的 UIBackgroundModes: [bluetooth-central] 配套。
+      有了它，系统才会在 App 进后台后继续投递 CoreBluetooth 的
+      连接状态变化与恢复事件 —— 这是自动解锁能否在锁屏后继续工作的关键。
+    -->
+    <key>com.apple.developer.bluetooth-central-background</key>
+    <true/>
+
+    <!--
+      3) 后台运行（无限制）。
+      这条在越狱环境下生效，作用是**不因后台时间过久被系统直接挂起**。
+      未越狱设备会忽略这条；XinaA15 下有效。
+    -->
+    <key>com.apple.private.backgroundtask.allow</key>
+    <true/>
+
+    <!--
+      4) 关闭 jetsam（内存压力回收）对本进程的优先级降级。
+      越狱专用私有键。让系统在内存吃紧时优先杀别的 App 而不是本进程。
+      这是「保活」里最直接的一环。
+    -->
+    <key>com.apple.private.jetsam.disable</key>
+    <true/>
+
+    <!--
+      5) 允许在后台持续使用 CoreLocation 的显著变化 / 区域监听。
+      作为蓝牙之外的**第二路唤醒源**：即使蓝牙被系统降频，
+      位置显著变化也能把进程唤醒，重新拉起蓝牙扫描。
+    -->
+    <key>com.apple.developer.location.push</key>
     <true/>
 </dict>
 </plist>

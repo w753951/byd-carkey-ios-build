@@ -62,6 +62,8 @@ public final class CarKeySession {
     public let judge: BleAutoJudge
     public let engine: BydKeyEngine
     public let states: CarStates
+    /// 后台保活。会话负责把链路状态同步给它。
+    public let keeper = BackgroundKeeper()
 
     // MARK: - 状态
 
@@ -81,6 +83,8 @@ public final class CarKeySession {
     // MARK: - 回调
 
     public var onEvent: ((SessionEvent) -> Void)?
+    /// 发现蓝牙设备（扫描页用）。
+    public var onDiscoverDevice: ((DiscoveredDevice) -> Void)?
     /// 直接拿日志。
     public var onLog: ((String) -> Void)? {
         didSet {
@@ -118,6 +122,9 @@ public final class CarKeySession {
         // ===== 链路（Session 是唯一持有者，事件再转发给引擎） =====
         link.onStateChange = { [weak self] s in
             guard let self = self else { return }
+            // 链路状态同步给保活层：已连接时后台优先级最高
+            if case .ready = s { self.keeper.notifyLinkConnected() }
+            if case .idle = s { self.keeper.notifyLinkDisconnected() }
             self.onEvent?(.link(s))
             // 引擎要跟踪链路相位来做握手/重连判定
             self.engine.onLinkPhase(s)
@@ -157,6 +164,8 @@ public final class CarKeySession {
             }
             // 广播里的 RSSI 同样进判定流水线
             self.feedRssi(dev.rssi)
+            // 上抛给界面：扫描页需要设备列表才能让用户挑车
+            self.onDiscoverDevice?(dev)
         }
 
         // 收包必须交给引擎：它是唯一的协议解析者
@@ -296,21 +305,27 @@ public final class CarKeySession {
     /// 启动会话。
     ///
     /// 依次：检查总开关 → 加载凭证 → 检查临时停车 → 激活蓝牙 → 启动扫描调度。
-    public func start() {
-        guard !running else { return }
+    /// - Returns: 是否真的启动了。返回 false 时 lastStartFailure 给出原因。
+    @discardableResult
+    public func start() -> Bool {
+        if running { return true }
 
         guard store.enabled else {
+            lastStartFailure = "总开关已关闭"
             Diag.log("[会话] 车钥匙总开关已关闭")
-            return
+            return false
         }
         guard let cred = store.credential() else {
+            lastStartFailure = "凭证不完整（需先填 DK 或老协议 uid+密码）"
             Diag.log("[会话] 凭证不完整，无法启动：\n\(store.describe())")
-            return
+            return false
         }
         guard !store.tempParkActive(now: Date().timeIntervalSince1970) else {
+            lastStartFailure = "临时停车生效中"
             Diag.log("[会话] 临时停车生效中，暂停自动功能")
-            return
+            return false
         }
+        lastStartFailure = nil
 
         running = true
         link.activate()
@@ -331,10 +346,57 @@ public final class CarKeySession {
         guardEngine.startScan()
 
         Diag.log("[会话] 已启动，模式=\(cred.mode.rawValue)，目标=\(guardEngine.targetMac)")
+
+        // 启动即开保活：iOS 上不叠这一层，锁屏后很快会被降频
+        keeper.onLog = { msg in Diag.log(msg) }
+        keeper.start()
+        return true
     }
 
+    /// 上一次 start() 失败的原因。成功后清空。
+    public private(set) var lastStartFailure: String?
+
+    // MARK: - 扫描与绑定（供「添加车辆」流程使用）
+
+    /// 开始裸扫描（不启动判定链，只用来列设备）。
+    /// 与 start() 的区别：不需要凭证，也不跑自动逻辑。
+    public func startDiscovery() {
+        link.activate()
+        link.allowDuplicates = true
+        link.startScan(withServiceFilter: false)
+        Diag.log("[扫描] 开始搜索周边蓝牙设备")
+    }
+
+    /// 停止裸扫描。
+    public func stopDiscovery() {
+        link.stopScan()
+        Diag.log("[扫描] 停止搜索")
+    }
+
+    /// 选定目标车辆（记住 UUID），后续判定/连接都指向它。
+    public func bindTarget(_ dev: DiscoveredDevice) {
+        cachedPeripheralID = dev.id
+        let desc = dev.name ?? dev.id.uuidString
+        store.setMac(desc)
+        Diag.log("[绑定] 目标车辆设为 \(desc)  rssi=\(dev.rssi)")
+    }
+
+    /// 当前绑定的目标标识（界面展示用）。
+    public var boundTargetName: String {
+        store.mac()
+    }
+
+    /// 主动连接当前目标（绑定后手动验证用）。
+    public func connectBoundTarget() {
+        guard let id = cachedPeripheralID else {
+            Diag.log("[连接] 还没有绑定目标车辆")
+            return
+        }
+        link.connect(id)
+    }
     public func stop() {
         running = false
+        keeper.stop()
         cancelConnectTimeout()
         catchUpTimer?.invalidate(); catchUpTimer = nil
         guardEngine.stop()
