@@ -27,6 +27,7 @@
 
 import AVFoundation
 import SwiftUI
+import BydCarKey
 
 // MARK: - 扫码模型
 
@@ -93,6 +94,15 @@ final class ScanModel: NSObject, ObservableObject {
     /// 允许再次扫码（导入失败后重试用）。
     func rearm() {
         delivered = false
+    }
+
+    /// 外部写一行提示到状态条。
+    ///
+    /// `status` 对外是 `private(set)`，因为它绝大部分时候由 session 回调写；
+    /// 但扫码页发现「扫到的不是凭证 JSON」时也要提示，所以留这个入口，
+    /// 而不是把 `status` 做成可随意写的 `@Published var`。
+    func note(_ text: String) {
+        status = text
     }
 
     // MARK: 私有
@@ -346,7 +356,7 @@ struct ScanImportView: View {
 
         // 只处理看起来像 JSON 的内容，避免扫到别的码就乱导入
         guard trimmed.hasPrefix("{") || trimmed.hasPrefix("[") else {
-            scan.status = "这不是凭证 JSON（应以 { 开头），请扫对应的二维码"
+            scan.note("这不是凭证 JSON（应以 { 开头），请扫对应的二维码")
             scan.rearm()
             return
         }
