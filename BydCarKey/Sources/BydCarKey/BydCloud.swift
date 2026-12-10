@@ -102,9 +102,33 @@ public enum BydCloudError: LocalizedError, Equatable {
         case .network(let m): return "网络错误：\(m)"
         case .http(let c): return "HTTP \(c)"
         case .badResponse(let m): return "响应格式异常：\(m)"
-        case .server(let c, let m): return m.isEmpty ? "服务端错误码 \(c)" : "服务端错误码 \(c)：\(m)"
+        case .server(let c, let m): return BydCloudError.explainServerCode(c, m)
         case .crypto(let m): return "加解密失败：\(m)"
         case .unauthorized: return "未登录或登录已过期"
+        }
+    }
+
+    /// 把云端业务码翻译成人能看懂的一句话。
+    ///
+    /// 216 / 224 这两个码是排查时的主角：
+    ///   · 216 `数据请求失败（271）` —— 路由通了，但请求体里缺字段。
+    ///     最常见就是 `watchImei` 为空：没导入云会话时发出去必然是这个码。
+    ///   · 224 `网络繁忙，请稍后再试` —— 服务端拿到的 `request` 解不开
+    ///     （不是合法密文，或密钥不匹配）。说明加密层还没对上。
+    ///
+    /// 把它们写清楚，是因为光看数字完全不知道该往哪查。
+    static func explainServerCode(_ code: Int, _ message: String) -> String {
+        let tail = message.isEmpty ? "" : "（服务端原话：\(message)）"
+        switch code {
+        case 216:
+            return "服务端拒绝了请求体（code 216）\(tail)。"
+                + "路由已通，缺的是请求参数——多半是 watchImei 为空，"
+                + "需要先导入云会话。"
+        case 224:
+            return "服务端解不开请求密文（code 224）\(tail)。"
+                + "说明 request 字段不是它认的密文格式，属于加密层问题。"
+        default:
+            return message.isEmpty ? "服务端错误码 \(code)" : "服务端错误码 \(code)：\(message)"
         }
     }
 }
@@ -212,9 +236,33 @@ public final class BydCloud {
             throw BydCloudError.badResponse("空响应")
         }
 
-        // 5) 解外层，取 response 字段
-        guard let outer = Self.parseJSONObject(text),
-              let inner = outer["response"] as? String else {
+        // 5) 先判业务码，再谈解密。
+        //
+        // === 这一步的顺序绝对不能反（踩过，报错会完全误导）===
+        //
+        // 服务端在"路由通了但请求体不对"时回的是**明文** JSON：
+        //
+        //     {"code":216,"message":"数据请求失败（271）"}
+        //
+        // 这种响应里**根本没有 response 字段**，没有任何密文。
+        // 但如果先抓 `response` 再解密，就会拿着整个 JSON 去 base64 解码，
+        // 抛出的却是 `加解密失败：响应不是合法 base64` ——
+        // 把一个明确的"缺参数/签名不对"伪装成了"加密算法没对上"，
+        // 排查方向直接跑偏（这也是为什么之前那版看不出真原因）。
+        //
+        // 正确顺序：先看有没有 response，没有就按业务码报错。
+        guard let outer = Self.parseJSONObject(text) else {
+            throw BydCloudError.badResponse(String(text.prefix(200)))
+        }
+
+        guard let inner = outer["response"] as? String else {
+            // 无 response：一定是业务错误。把服务端原话原样抛出去。
+            let code = Self.businessCode(outer)
+            let msg = Self.businessMessage(outer)
+            if let c = code {
+                throw BydCloudError.server(code: c, message: msg)
+            }
+            // 连业务码都没有，就是格式不对
             throw BydCloudError.badResponse(String(text.prefix(200)))
         }
 

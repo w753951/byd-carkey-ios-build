@@ -26,6 +26,7 @@
 //
 
 import SwiftUI
+import UIKit
 import BydCarKey
 
 struct QrAuthSheet: View {
@@ -33,8 +34,41 @@ struct QrAuthSheet: View {
     @ObservedObject var model: SessionModel
     @Environment(\.presentationMode) private var presentationMode
 
+    /// 本车是不是老协议（legacy）。在 `init` 里定死，不在 `onAppear` 里算。
+    ///
+    /// === 为什么必须这样分流（这是「扫码授权钥匙」一直失败的真正原因）===
+    ///
+    /// 这张面板原来只有一条路：`BydQrAuth` 出码 → 轮询 → 换 DK → 落库。
+    /// 那条路是**新协议（DK）专用**的云端授权。
+    ///
+    /// 而本车 `carkey_mode = legacy`：车上根本不存在 DK 这一个东西，
+    /// 云链路走到底也换不出一个能用的 DK。所以它失败是结构性的，
+    /// 不是"加解密还没调通"——后者只是失败信息长得像而已，
+    /// 把人一路往密码学细节里带。
+    ///
+    /// 老协议要的东西只有一个来源：**已经绑定成功的那套蓝牙钥匙材料**
+    /// （车机 MAC + 11 位用户标识 + 14 字节密码载荷）。有了它就能直接控车，
+    /// 一次云请求都不用发。所以 legacy 分支做成纯本地录入。
+    @State private var isLegacy: Bool
+
+    /// 老协议录入字段。
+    @State private var legacyMac = ""
+    @State private var legacyUid = ""
+    @State private var legacyPwd = ""
+    @State private var legacyVin = ""
+    /// 保存结果提示。
+    @State private var legacyMsg = ""
+    @State private var legacyOK = false
+
     /// 授权控制器。进面板时创建，退出时取消。
     @State private var auth: BydQrAuth?
+
+    init(model: SessionModel) {
+        _model = ObservedObject(wrappedValue: model)
+        // 直接读库里的真实模式。注意 `CarKeyStore.mode()` 先读 `carkey_mode`
+        // 再回落 `ble_proto_mode`，和 Android 侧一致，不要在这里另立判断。
+        _isLegacy = State(initialValue: model.store.isLegacy())
+    }
 
     @State private var stateText = "未开始"
     @State private var qrContent = ""
@@ -54,6 +88,183 @@ struct QrAuthSheet: View {
     @State private var foundGateway: String?
 
     var body: some View {
+        Group {
+            if isLegacy {
+                legacyBody
+            } else {
+                cloudBody
+            }
+        }
+        .navigationTitle(isLegacy ? "录入蓝牙钥匙" : "扫码授权钥匙")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear(perform: bootstrap)
+        .onDisappear {
+            if !finished { auth?.cancel() }
+        }
+    }
+
+    // MARK: - 老协议录入体
+
+    /// 老协议不需要云端。这里只做一件事：把已经绑定好的钥匙材料落库。
+    ///
+    /// 一旦落库成功，`CarKeyStore.key()` 就能返回可用凭证，
+    /// `CarKeySession` 直接开始走蓝牙控车，全程不发一次云请求。
+    private var legacyBody: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+
+                Text("本车是老协议（密码）钥匙，不走云端授权。"
+                     + "填好下面四项即可直接控车 —— 它们就是已经绑定成功的那套蓝牙钥匙材料。")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    legacyField("车机 MAC（如 F1:47:F1:1F:E0:AC）", $legacyMac)
+                    legacyField("用户标识（11 位）", $legacyUid)
+                    legacyField("密码载荷（28 位十六进制）", $legacyPwd)
+                    legacyField("VIN（可空）", $legacyVin)
+                }
+
+                HStack(spacing: 12) {
+                    Button("保存") { saveLegacy() }
+                        .buttonStyle(.borderedProminent)
+
+                    Button("从粘贴板识别") { pasteLegacy() }
+                        .buttonStyle(.bordered)
+
+                    Spacer()
+                }
+
+                if !legacyMsg.isEmpty {
+                    Text(legacyMsg)
+                        .font(.caption)
+                        .foregroundColor(legacyOK ? .green : .red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if legacyOK {
+                    statusCard(
+                        title: "凭证已就绪",
+                        body: model.store.describe(),
+                        tint: .green
+                    )
+                }
+
+                statusCard(
+                    title: "这些值从哪来",
+                    body: "在已经绑定成功的安卓端导出即可：\n"
+                        + "ble_target_mac · ble_watch_user_id · ble_watch_pwd · ble_watch_vin\n\n"
+                        + "`ble_watch_pwd` 是**已经算好的 14 字节载荷**（28 个十六进制字符），"
+                        + "直接填入，不要再做哈希。",
+                    tint: .blue
+                )
+            }
+            .padding(18)
+        }
+    }
+
+    private func legacyField(_ title: String, _ binding: Binding<String>) -> some View {
+        TextField(title, text: binding)
+            .font(.callout.monospaced())
+            .textFieldStyle(RoundedBorderTextFieldStyle())
+            .autocapitalization(.none)
+            .disableAutocorrection(true)
+    }
+
+    private func statusCard(title: String, body: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.caption.bold())
+            Text(body)
+                .font(.caption.monospaced())
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(tint.opacity(0.10)))
+    }
+
+    /// 保存老协议凭证。
+    ///
+    /// 每一步都用 `CarKeyStore` 里已有的写入接口，不在 UI 层重复校验逻辑 ——
+    /// 那些接口已经把「28 位十六进制直接存、明文才 MD5」这个致命分叉处理对了。
+    private func saveLegacy() {
+        let store = model.store
+        let mac = legacyMac.trimmingCharacters(in: .whitespacesAndNewlines)
+        let uid = legacyUid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pwd = legacyPwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let vin = legacyVin.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 先声明成老协议，避免库里残留 `dk` 把后续判定带偏
+        store.setMode(.legacy)
+
+        if !mac.isEmpty { store.setMac(mac) }
+        if !vin.isEmpty { store.setVin(vin) }
+        if !uid.isEmpty { store.setUid11(uid) }
+
+        if !pwd.isEmpty {
+            // 28 位十六进制 = 已算好的载荷，必须走 setPasswordHex（不做 MD5）。
+            // 这是踩过的坑：对载荷再 MD5 一遍，帧格式全对、CRC 全对，车就是不认。
+            let isHexPayload = (pwd.count == 28) && pwd.allSatisfy { $0.isHexDigit }
+            if isHexPayload {
+                if !store.setPasswordHex(pwd) {
+                    legacyMsg = "密码载荷格式不对：需 28 位十六进制"
+                    legacyOK = false
+                    return
+                }
+            } else {
+                store.setPassword(pwd)
+            }
+        }
+
+        if let k = store.key() {
+            legacyOK = true
+            legacyMsg = "已保存 · 密码来源 \(store.pwdSource()) · 标识 \(k.uid11)"
+            model.reloadAuthorization()
+            model.appendLog("[钥匙] 老协议凭证已录入（MAC \(k.mac)，标识 \(k.uid11)）")
+            model.appendLog("[钥匙] 当前状态：\n" + store.describe())
+        } else {
+            legacyOK = false
+            legacyMsg = "还不完整：11 位标识和密码都必须有。\n" + store.describe()
+        }
+    }
+
+    /// 从粘贴板自动识别。
+    ///
+    /// 支持两种东西：
+    ///   1) 凭证二维码里的那段 JSON（含 `legacy` 段）；
+    ///   2) 直接抄来的 JSON（`ble_target_mac` 等平铺）。
+    /// 这样就不必逐项手抄 28 位十六进制 —— 抄错一位车上就是认证失败。
+    private func pasteLegacy() {
+        let text = UIPasteboard.general.string ?? ""
+        guard !text.isEmpty else {
+            legacyMsg = "粘贴板是空的"
+            legacyOK = false
+            return
+        }
+        let rep = CredentialImport.apply(json: text, to: model.store)
+        if rep.legacyReady {
+            legacyOK = true
+            legacyMsg = "已从粘贴板识别并写入 · " + rep.steps.joined(separator: " / ")
+            // 回填到界面，方便核对到底写进去了什么
+            let store = model.store
+            legacyMac = store.mac()
+            legacyUid = store.uid11()
+            legacyVin = store.vin()
+            let p = store.pwdSource()
+            legacyPwd = store.pwd14().map { String(format: "%02X", $0) }.joined()
+            legacyMsg += " · \(p)"
+            model.reloadAuthorization()
+            model.appendLog("[钥匙] 粘贴板导入成功：\(rep.steps.joined(separator: " / "))")
+        } else {
+            legacyOK = false
+            legacyMsg = "粘贴板内容里没有可用的老协议字段。\n" + rep.steps.joined(separator: " / ")
+        }
+    }
+
+    // MARK: - 新协议（DK）云端授权体
+
+    private var cloudBody: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -120,12 +331,6 @@ struct QrAuthSheet: View {
             .font(.callout)
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
-        }
-        .navigationTitle("扫码授权钥匙")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear(perform: bootstrap)
-        .onDisappear {
-            if !finished { auth?.cancel() }
         }
     }
 
@@ -208,6 +413,26 @@ struct QrAuthSheet: View {
     // MARK: 流程
 
     private func bootstrap() {
+        // 老协议：不启动任何云流程，只把库里已有的值回填到输入框。
+        //
+        // 这一步是整张面板能不能用的分水岭。原来 legacy 车也被拉去出码，
+        // 出码必然失败，失败信息长得像密码学问题，于是排查方向被彻底带偏。
+        if isLegacy {
+            let store = model.store
+            legacyMac = store.mac()
+            legacyUid = store.uid11()
+            legacyVin = store.vin()
+            let pwd = store.pwd14()
+            legacyPwd = pwd.isEmpty ? "" : pwd.map { String(format: "%02X", $0) }.joined()
+            if store.hasLegacy() {
+                legacyOK = true
+                legacyMsg = "库里已有可用凭证（\(store.pwdSource())），可直接控车；如要换车再改上面四项。"
+            }
+            appendLog("模式：老协议（密码）· 不走云端，直接蓝牙控车")
+            appendLog("当前凭证：\n" + store.describe())
+            return
+        }
+
         guard auth == nil else { return }
 
         // 出码请求必须带真实设备身份，否则服务端一律回 code 216。
