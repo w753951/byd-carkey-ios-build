@@ -226,6 +226,57 @@ final class CredentialImportTests: XCTestCase {
         XCTAssertEqual(store.pwd14(), LegacyBleFrames.pwd14(of: "mypassword"))
     }
 
+    /// 明文口令**必须保留原大小写**。
+    ///
+    /// 回归测试。曾经这里对密码串统一做了 `.uppercased()`，于是
+    ///   MD5("mypassword") = 34819d7b...  （正确）
+    ///   MD5("MYPASSWORD") = e0fac2dd...  （大写后的错值）
+    /// 帧格式、CRC 全都对，车上就是不认 —— 最难查的那类失败。
+    func testPlainPasswordKeepsCase() {
+        let json = """
+        {"legacy":{"ble_target_mac":"AA:BB:CC:DD:EE:FF",
+         "ble_watch_pwd":"MyPassWord",
+         "ble_watch_user_id":"13800138000",
+         "ble_watch_vin":"V","carkey_mode":"legacy"}}
+        """
+        let suite = "test.import.case"
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let store = CarKeyStore(suiteName: suite)
+
+        CredentialImport.apply(json: json, to: store)
+
+        // 存的必须是原样，不能变成 "MYPASSWORD"
+        XCTAssertEqual(store.cloudValue(BydKeyCodes.PrefKey.bleWatchPwd), "MyPassWord")
+        // MD5 也必须按原样算
+        XCTAssertEqual(store.pwd14(), LegacyBleFrames.pwd14(of: "MyPassWord"))
+        XCTAssertNotEqual(store.pwd14(), LegacyBleFrames.pwd14(of: "MYPASSWORD"))
+    }
+
+    /// 28 位十六进制载荷则应当被规范成大写（只影响显示，字节不变）。
+    func testHexPasswordUppercased() {
+        let json = """
+        {"legacy":{"ble_target_mac":"AA:BB:CC:DD:EE:FF",
+         "ble_watch_pwd":"aabbccddeeff0011223344556677",
+         "ble_watch_user_id":"13800138000",
+         "ble_watch_vin":"V","carkey_mode":"legacy"}}
+        """
+        let suite = "test.import.hexcase"
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let store = CarKeyStore(suiteName: suite)
+
+        CredentialImport.apply(json: json, to: store)
+
+        XCTAssertEqual(store.cloudValue(BydKeyCodes.PrefKey.bleWatchPwd),
+                       "AABBCCDDEEFF0011223344556677")
+        XCTAssertEqual(store.pwdSource(), "ble_watch_pwd(hex14)")
+        // 直接解码，不做 MD5
+        XCTAssertEqual(store.pwd14(),
+                       [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00,
+                        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77])
+    }
+
     /// 真正的明文口令回落键 `carkey_pwd` 才报 `carkey_pwd(plain-md5)`。
     ///
     /// `setValue` 是私有的，所以直接写 UserDefaults（前缀 `carkey_store.`）。

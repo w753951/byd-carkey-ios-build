@@ -119,14 +119,22 @@ public enum CredentialImport {
         }
 
         if !pwdHex.isEmpty {
-            let clean = pwdHex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let clean = pwdHex.trimmingCharacters(in: .whitespacesAndNewlines)
             if clean.count == 28, clean.allSatisfy({ $0.isHexDigit }) {
-                store.setPasswordHex(clean)
+                // 十六进制载荷：大写便于比较，字节值不变
+                store.setPasswordHex(clean.uppercased())
                 rep.steps.append("蓝牙密码 → 28 位十六进制（直接存，不 MD5）")
             } else {
-                // 非 28 hex：按 Android 兜底当明文密码
+                // 非 28 hex：按 Android 兜底当明文密码。
+                //
+                // **绝不能 uppercased()。** 明文口令对大小写敏感，
+                // 大写之后 MD5 出来是另一串字节，车上认证必然失败，
+                // 而且失败得毫无线索（帧格式全对、CRC 全对、就是不认）。
+                // 这个 bug 被 testPlainPasswordFallback 抓到过：
+                //   MD5("mypassword") = 34819d7beeabb9260a5c854bc85b...
+                //   MD5("MYPASSWORD") = e0fac2dd2c00ffe30f27a6d14568...  ← 大写后的错值
                 store.setPassword(clean)
-                rep.steps.append("蓝牙密码 → 非 28 hex，按明文走 MD5 兜底")
+                rep.steps.append("蓝牙密码 → 非 28 hex，按明文走 MD5 兜底（保留原大小写）")
             }
         } else {
             rep.steps.append("缺少 ble_watch_pwd")
