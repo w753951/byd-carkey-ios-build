@@ -358,15 +358,17 @@ private struct ImportSection: View {
                     HStack {
                         Button("清空") { json = "" }
                         Spacer()
-                        Button("导入") {
+                        // iOS 15 兼容性坑：Button 上的 .bold() 和 .fontWeight() 都是
+                        // View 扩展，只在 iOS 16+ 可用。唯一 13+ 可用的写法是把
+                        // 加粗放在 Text 上（Text.bold()），所以这里用 label 形式。
+                        Button {
                             let r = CredentialImport.apply(json: json, to: model.store)
                             report = r
                             model.appendLog("导入凭证：\(r.legacyReady ? "成功" : "不完整")")
                             showEditor = false
+                        } label: {
+                            Text("导入").bold()
                         }
-                        // 注意：Button 上的 .bold() 是 View.bold()，iOS 16+ 才有。
-                        // iOS 15 下要写 .fontWeight(.bold)。（Text.bold() 才是 13+ 可用。）
-                        .fontWeight(.bold)
                     }
                 }
                 .padding()

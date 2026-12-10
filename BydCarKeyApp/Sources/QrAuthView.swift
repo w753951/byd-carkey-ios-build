@@ -573,14 +573,15 @@ struct QrAuthView: View {
                         qr.prefillFromStored(store: model.store, baseURL: baseURL)
                     }
                     Spacer()
-                    Button("应用") {
+                    // Button.bold()/Button.fontWeight() 都是 iOS 16+ 的 View 扩展。
+                    // iOS 15 唯一可行写法：把加粗放进 Text label（Text.bold() 是 13+）。
+                    Button {
                         if qr.applySession(qr.sessionJSON) {
                             showSessionEditor = false
                         }
+                    } label: {
+                        Text("应用").bold()
                     }
-                    // Button 上的 .bold() 是 View.bold()，iOS 16+ 才有；
-                    // iOS 15 必须用 .fontWeight(.bold)。
-                    .fontWeight(.bold)
                 }
             }
             .padding()
