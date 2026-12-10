@@ -360,7 +360,16 @@ final class SessionModel: ObservableObject {
             let exit = session.judge.exitThreshold(now: now)
             lines.append("判定值 \(r) dBm（进入 \(enter) / 离开 \(exit)）")
         } else {
-            lines.append("尚未收到 RSSI 采样")
+            // 采集中但一直没有 RSSI —— 这是最常见的「采集没反应」。
+            // 明确区分三种原因，不然用户只能猜是蓝牙坏了还是没走近。
+            if running {
+                lines.append("尚未收到车机信号。可能原因：\n"
+                             + "· 距离太远（先在车旁 2 米内）\n"
+                             + "· 车机蓝牙已休眠（拉一下门把手/按一下钥匙唤醒）\n"
+                             + "· 车机未广播 BYD 服务（见消息页 [扫描] 日志）")
+            } else {
+                lines.append("尚未收到 RSSI 采样")
+            }
         }
         return lines.joined(separator: "\n")
     }

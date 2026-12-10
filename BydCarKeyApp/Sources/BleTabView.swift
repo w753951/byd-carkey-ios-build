@@ -217,10 +217,23 @@ private struct LocationHintCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("系统定位服务未开启，蓝牙扫描收不到车机信号")
+            // === 原来这里写「定位未开启，蓝牙扫描收不到车机信号」——是错的 ===
+            //
+            // iOS 用 CoreBluetooth 扫描 BLE 广播**完全不需要定位权限**。
+            // 定位只在两种场景才需要：
+            //   1) 读 WiFi SSID（判断「到家暂停自动上锁」）
+            //   2) 背景显著位置变化唤醒（第二路唤醒源，可选）
+            //
+            // 写成那样会让用户以为不给定就不能采集，白卡在第一步。
+            // 现在按真实影响分两档说明，不阻断主流程。
+            Text("定位权限未开启")
                 .font(.callout).foregroundColor(.orange)
                 .fixedSize(horizontal: false, vertical: true)
-            MainButton(title: "去开启定位", filled: false, tint: .accentColor, action: onTap)
+            Text("不影响蓝牙扫描与解锁 —— 那两项只用蓝牙。\n"
+                 + "开启后可用「到家暂停自动上锁」，并在锁屏后多一路位置唤醒。")
+                .font(.caption).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            MainButton(title: "去开启定位（可选）", filled: false, tint: .accentColor, action: onTap)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)

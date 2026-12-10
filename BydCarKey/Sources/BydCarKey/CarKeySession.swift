@@ -73,6 +73,8 @@ public final class CarKeySession {
     private let pocket = PocketDetector.shared
     /// 已缓存的设备 UUID（iOS 无 MAC，只能用 `CBPeripheral.identifier`）。
     private var cachedPeripheralID: UUID?
+    /// 已忽略的非目标 BLE 设备计数（诊断用，低频打印）。
+    private var nonTargetSightings = 0
     /// 链路超时定时器。
     private var connectTimeoutTimer: Timer?
     /// 上一次链路是否可用（用于识别断开沿）。
@@ -158,12 +160,42 @@ public final class CarKeySession {
 
         link.onDiscover = { [weak self] dev in
             guard let self = self else { return }
-            // 记住目标设备 UUID
-            if self.cachedPeripheralID == nil {
-                self.cachedPeripheralID = dev.id
+            // === 关键过滤：只把「本车」的广播喂进判定流水线 ===
+            //
+            // 原来这里无条件 `feedRssi(dev.rssi)` —— 附近任何一个 BLE 设备
+            // （耳机、手环、别人手机、iPad）的 RSSI 都会被当成车机信号，
+            // 于是「判定值」永远在跳，走近车也不会正确地翻到「近」。
+            //
+            // iOS 的 CoreBluetooth **不暴露外设 MAC 地址**（隐私设计），
+            // 所以不能按 F1:47:F1:1F:E0:AC 匹配。可行的判据只有两个：
+            //   1) 广播里带 BYD 私有服务 UUID —— 最可靠
+            //   2) 设备名匹配 —— 兜底
+            //
+            // 两者都不满足的设备一律丢弃，不进判定、不更新 RSSI 历史。
+            let isByd = dev.hasBydService
+            let nameOK: Bool = {
+                guard let n = dev.name, !n.isEmpty else { return false }
+                let u = n.uppercased()
+                return u.contains("BYD") || u.contains("QIN") || u.contains("DI")
+            }()
+
+            if isByd || nameOK {
+                // 记住目标设备 UUID（同一外设的 identifier 在本机稳定）
+                if self.cachedPeripheralID == nil {
+                    self.cachedPeripheralID = dev.id
+                    Diag.log("[扫描] 锁定目标：\(dev.name ?? "未命名") rssi=\(dev.rssi)"
+                             + "\(isByd ? "（含 BYD 服务）" : "（按名称匹配）")")
+                }
+                self.feedRssi(dev.rssi)
+            } else {
+                // 非目标设备：只做低频诊断，避免刷屏
+                self.nonTargetSightings += 1
+                if self.nonTargetSightings % 20 == 1 {
+                    Diag.log("[扫描] 已忽略 \(self.nonTargetSightings) 个非车机设备"
+                             + "（示例：\(dev.name ?? "未命名") rssi=\(dev.rssi)，"
+                             + "无 BYD 服务）")
+                }
             }
-            // 广播里的 RSSI 同样进判定流水线
-            self.feedRssi(dev.rssi)
             // 上抛给界面：扫描页需要设备列表才能让用户挑车
             self.onDiscoverDevice?(dev)
         }
